@@ -11,3 +11,8 @@ pyautogui
 pyperclip
 mss
 rich
+uiautomation
+manifold3d
+shapely
+trimesh
+matplotlib

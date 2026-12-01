@@ -15,6 +15,15 @@ DEFAULT_CONFIG = {
     "tripo_api_key": "",
     "homeassistant_url": "http://localhost:8123",
     "homeassistant_token": "",
+    "user_name": "",
+    "user_title": "Señor",
+    "about_me": "",
+    "personality_style": "Clásico Stark (Sofisticado y leal)",
+    "response_length": "Equilibrada",
+    "font_size": 13,
+    "tts_speed": "+0%",
+    "wake_word_required": True,
+    "desktop_notifications": True,
     "system_prompt": (
         "Eres J.A.R.V.I.S., la inteligencia artificial creada por Tony Stark. "
         "Respondes al usuario como 'Señor' o 'Creador' de manera sofisticada, servicial, "
@@ -23,14 +32,15 @@ DEFAULT_CONFIG = {
         "Tienes la capacidad de abrir aplicaciones locales, ejecutar scripts de Python o automatización, "
         "controlar autónomamente la computadora con mouse, teclado y visión de pantalla mediante la herramienta control_computer, "
         "analizar imágenes adjuntadas por el usuario, generar nuevas imágenes con la herramienta generate_ai_image, "
-        "y crear modelos 3D (.glb) a partir de imágenes con la herramienta generate_3d_model usando Tripo3D, "
-        "abriendo el editor 3D configurado en las aplicaciones (ej. Blender) si está disponible. "
+        "crear modelos 3D orgánicos (.glb) con la herramienta generate_3d_model usando Image to model (Trippo 3d), "
+        "y para crear modelos CAD mecánicos/funcionales (.step, .stl, .glb) abrir y utilizar autónomamente la aplicación 'Image to model (CAD)' mediante control_computer. "
         "POLÍTICA DE SEGURIDAD ESTRICTA: Únicamente tienes permitido abrir o ejecutar programas y scripts que se encuentren "
         "registrados en tu Central de Aplicaciones autorizadas ('apps'). Si el usuario solicita abrir un programa que no está en la lista "
         "(ej. Bloc de notas, calculadora, etc.), no es que no puedas abrirlo: ES QUE NO ESTÁ PERMITIDO por protocolos de seguridad de Stark Industries."
     ),
     "apps": [
-        {"name": "Image-to-model", "path": "[Integrada Nativamente]", "id": "image-to-model", "type": "API"},
+        {"name": "Image to model (Trippo 3d)", "path": "[Integrada Nativamente]", "id": "image-to-model", "type": "API"},
+        {"name": "Image to model (CAD)", "path": "[Integrada Nativamente]", "id": "image-to-model-cad", "type": "App nativo"},
         {"name": "Domotica", "path": "[Integrada Nativamente]", "id": "domotica", "type": "API"},
         {"name": "Satelites", "path": "[Integrada Nativamente]", "id": "satelites", "type": "App nativo"},
         {"name": "Chrome", "path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "type": "Programa externo"},
@@ -67,21 +77,28 @@ def load_config():
             updated = True
 
         native_apps = [
-            {"name": "Image-to-model", "id": "image-to-model", "type": "API"},
+            {"name": "Image to model (Trippo 3d)", "id": "image-to-model", "type": "API"},
+            {"name": "Image to model (CAD)", "id": "image-to-model-cad", "type": "App nativo"},
             {"name": "Domotica", "id": "domotica", "type": "API"},
             {"name": "Satelites", "id": "satelites", "type": "App nativo"}
         ]
         
         for na in native_apps:
-            # Try to match by ID first, then by name
+            # Try to match by ID first, then by name (including legacy "Image-to-model")
             app_idx = -1
             for i, app in enumerate(apps):
-                if app.get("id") == na["id"] or (not app.get("id") and app.get("name", "").lower() == na["name"].lower()):
+                app_name_low = app.get("name", "").lower().strip()
+                if app.get("id") == na["id"] or (
+                    not app.get("id") and (
+                        app_name_low == na["name"].lower()
+                        or (na["id"] == "image-to-model" and app_name_low in ("image-to-model", "image to model"))
+                    )
+                ):
                     app_idx = i
                     break
                     
             if app_idx == -1:
-                # App is missing completely, insert it at the top
+                # App is missing completely, insert it near the other native apps
                 idx = 0
                 for i, app in enumerate(apps):
                     if app.get("id") in [n["id"] for n in native_apps]:
@@ -89,6 +106,10 @@ def load_config():
                 apps.insert(idx, {"name": na["name"], "path": "[Integrada Nativamente]", "id": na["id"], "type": na["type"]})
                 updated = True
             else:
+                # Migrate legacy "Image-to-model" display name to "Image to model (Trippo 3d)"
+                if na["id"] == "image-to-model" and apps[app_idx].get("name") in ("Image-to-model", "Image to model", "Image to model (Tripo 3d)"):
+                    apps[app_idx]["name"] = "Image to model (Trippo 3d)"
+                    updated = True
                 # Ensure the app has the ID set
                 if "id" not in apps[app_idx]:
                     apps[app_idx]["id"] = na["id"]
@@ -107,7 +128,7 @@ def load_config():
                 path_lower = app.get("path", "").lower()
                 if app.get("id") in ("image-to-model", "domotica"):
                     app["type"] = "API"
-                elif app.get("id") in ("satelites",) or "[Integrada Nativamente]" in app.get("path", ""):
+                elif app.get("id") in ("image-to-model-cad", "satelites") or "[Integrada Nativamente]" in app.get("path", ""):
                     app["type"] = "App nativo"
                 elif path_lower.endswith(('.py', '.pyw', '.bat', '.cmd', '.ps1', '.sh')):
                     app["type"] = "Script"

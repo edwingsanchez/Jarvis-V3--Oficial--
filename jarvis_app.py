@@ -1,10 +1,15 @@
 import os
 import sys
+import re
+import math
 import json
+import webbrowser
 import threading
 import logging
 import requests
 import time
+import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
 from PIL import Image
@@ -14,6 +19,9 @@ from config_manager import load_config, save_config
 from gemini_client import JarvisAI
 from deepseek_client import JarvisDeepSeekAI
 from computer_controller import ComputerAgent
+from memory_scheduler import UserMemoryStore, ScheduleManager, ConversationHistoryStore
+from cad_generator import CADGeneratorEngine
+from viewer_3d import Interactive3DPreview
 
 try:
     if hasattr(sys.stdout, "reconfigure"):
@@ -47,13 +55,393 @@ logger = logging.getLogger("jarvis_app")
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")  # Default theme, we will customize colors
 
+
+class MarkdownBubbleText(tk.Text):
+    """
+    Lightweight rich-text Markdown renderer for J.A.R.V.I.S. chat bubbles.
+    Renders **bold**, *italic*, ***bold-italic***, `inline code`, ```code blocks```,
+    headings (# / ## / ###), bullet/numbered lists, blockquotes, and [links](url)
+    without displaying raw Markdown asterisks or backticks.
+    """
+
+    _CODE_SPAN_RE = re.compile(r"(`[^`\n]+`)")
+    _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+    _BOLD_ITALIC_RE = re.compile(r"(\*\*\*(.+?)\*\*\*|___(.+?)___)")
+    _BOLD_RE = re.compile(r"(\*\*(.+?)\*\*|__(.+?)__)")
+    _ITALIC_RE = re.compile(r"((?<!\*)\*([^*\n]+?)\*(?!\*)|(?<!\w)_([^_\n]+?)_(?!\w))")
+    _HEADING_RE = re.compile(r"^(#{1,4})\s+(.*)$")
+    _BULLET_RE = re.compile(r"^(\s*)[-*•]\s+(.*)$")
+    _NUMBERED_RE = re.compile(r"^(\s*)(\d+\.)\s+(.*)$")
+    _QUOTE_RE = re.compile(r"^>\s?(.*)$")
+    _HR_RE = re.compile(r"^\s*([-*_])\1{2,}\s*$")
+
+    def __init__(
+        self,
+        master,
+        markdown_text: str,
+        pt_size: int = 13,
+        wrap_px: int = 550,
+        bg_color: str = "#0d1b2a",
+        fg_color: str = "#ffffff",
+        accent_color: str = "#00e5ff",
+        scroll_canvas=None,
+        on_double_click=None,
+    ):
+        self._raw_markdown = str(markdown_text or "")
+        self._pt_size = max(10, min(22, int(pt_size or 13)))
+        self._wrap_px = max(160, int(wrap_px or 550))
+        self._bg_color = bg_color
+        self._fg_color = fg_color
+        self._accent_color = accent_color
+        self._scroll_canvas = scroll_canvas
+        self._logical_lines = []
+        self._link_counter = 0
+
+        try:
+            self._scale = float(ctk.ScalingTracker.get_widget_scaling(master))
+        except Exception:
+            self._scale = 1.0
+
+        self._init_fonts()
+
+        super().__init__(
+            master,
+            wrap="word",
+            bg=self._bg_color,
+            fg=self._fg_color,
+            font=self._font_normal,
+            borderwidth=0,
+            highlightthickness=0,
+            relief="flat",
+            padx=0,
+            pady=0,
+            spacing1=1,
+            spacing2=2,
+            spacing3=1,
+            cursor="arrow",
+            exportselection=True,
+            selectbackground="#1b4f72",
+            selectforeground="#ffffff",
+            insertbackground=self._bg_color,
+        )
+
+        self._configure_tags()
+        self._render_markdown()
+        self._recompute_geometry()
+
+        # Forward mouse wheel scrolling smoothly to the parent CTkScrollableFrame canvas
+        self.bind("<MouseWheel>", self._on_mousewheel)
+        if on_double_click is not None:
+            self.bind("<Double-1>", on_double_click)
+
+    def _px(self, pt: float) -> int:
+        return -max(9, int(round(pt * self._scale)))
+
+    def _init_fonts(self):
+        pt = self._pt_size
+        code_pt = max(9, pt - 1)
+        self._font_normal = tkfont.Font(family="Segoe UI", size=self._px(pt), weight="normal", slant="roman")
+        self._font_bold = tkfont.Font(family="Segoe UI", size=self._px(pt), weight="bold", slant="roman")
+        self._font_italic = tkfont.Font(family="Segoe UI", size=self._px(pt), weight="normal", slant="italic")
+        self._font_bold_italic = tkfont.Font(family="Segoe UI", size=self._px(pt), weight="bold", slant="italic")
+        self._font_code = tkfont.Font(family="Consolas", size=self._px(code_pt), weight="normal")
+        self._font_h1 = tkfont.Font(family="Segoe UI", size=self._px(pt + 4), weight="bold")
+        self._font_h2 = tkfont.Font(family="Segoe UI", size=self._px(pt + 2), weight="bold")
+        self._font_h3 = tkfont.Font(family="Segoe UI", size=self._px(pt + 1), weight="bold")
+
+    def _update_fonts_in_place(self):
+        pt = self._pt_size
+        code_pt = max(9, pt - 1)
+        self._font_normal.configure(size=self._px(pt))
+        self._font_bold.configure(size=self._px(pt))
+        self._font_italic.configure(size=self._px(pt))
+        self._font_bold_italic.configure(size=self._px(pt))
+        self._font_code.configure(size=self._px(code_pt))
+        self._font_h1.configure(size=self._px(pt + 4))
+        self._font_h2.configure(size=self._px(pt + 2))
+        self._font_h3.configure(size=self._px(pt + 1))
+
+    def _configure_tags(self):
+        indent_px = int(round(16 * self._scale))
+        code_pad_px = int(round(10 * self._scale))
+        self.tag_configure("bold", font=self._font_bold, foreground="#ffffff")
+        self.tag_configure("italic", font=self._font_italic, foreground=self._fg_color)
+        self.tag_configure("bold_italic", font=self._font_bold_italic, foreground="#ffffff")
+        self.tag_configure("code", font=self._font_code, background="#071322", foreground="#00e5ff")
+        self.tag_configure(
+            "code_block",
+            font=self._font_code,
+            background="#060d18",
+            foreground="#7bed9f",
+            lmargin1=code_pad_px,
+            lmargin2=code_pad_px,
+            rmargin=code_pad_px,
+            spacing1=3,
+            spacing3=3,
+        )
+        self.tag_configure("h1", font=self._font_h1, foreground=self._accent_color, spacing1=5, spacing3=3)
+        self.tag_configure("h2", font=self._font_h2, foreground=self._accent_color, spacing1=4, spacing3=2)
+        self.tag_configure("h3", font=self._font_h3, foreground="#48dbfb", spacing1=3, spacing3=2)
+        self.tag_configure("bullet_prefix", font=self._font_bold, foreground=self._accent_color)
+        self.tag_configure("list_item", lmargin2=indent_px)
+        self.tag_configure("quote_bar", font=self._font_bold, foreground=self._accent_color)
+        self.tag_configure("quote_text", font=self._font_italic, foreground="#b8c6db", lmargin2=indent_px)
+        self.tag_configure("hr", foreground="#2f3e56")
+
+    def _emit_styled_span(self, text: str, active_tags: tuple):
+        """Recursively parses inline Markdown (**bold**, *italic*, ***both***, `code`, [link](url))."""
+        if not text:
+            return
+
+        # 1. Split out literal `code` spans first so asterisks/underscores inside code are untouched
+        parts = self._CODE_SPAN_RE.split(text)
+        if len(parts) > 1:
+            for idx, part in enumerate(parts):
+                if not part:
+                    continue
+                if idx % 2 == 1 and part.startswith("`") and part.endswith("`") and len(part) >= 2:
+                    self.insert("end", part[1:-1], active_tags + ("code",))
+                else:
+                    self._emit_styled_span(part, active_tags)
+            return
+
+        # 2. Find earliest inline token among links, ***bold+italic***, **bold**, *italic*
+        candidates = []
+        m_lnk = self._LINK_RE.search(text)
+        if m_lnk:
+            candidates.append((m_lnk.start(), "link", m_lnk))
+        m_bi = self._BOLD_ITALIC_RE.search(text)
+        if m_bi:
+            candidates.append((m_bi.start(), "bold_italic", m_bi))
+        m_b = self._BOLD_RE.search(text)
+        if m_b:
+            candidates.append((m_b.start(), "bold", m_b))
+        m_i = self._ITALIC_RE.search(text)
+        if m_i:
+            candidates.append((m_i.start(), "italic", m_i))
+
+        if not candidates:
+            # Merge bold + italic into bold_italic tag so Tkinter applies both weight and slant
+            final_tags = self._normalize_style_tags(active_tags)
+            self.insert("end", text, final_tags)
+            return
+
+        candidates.sort(key=lambda item: item[0])
+        _, kind, match = candidates[0]
+
+        if match.start() > 0:
+            self.insert("end", text[:match.start()], self._normalize_style_tags(active_tags))
+
+        if kind == "link":
+            label, url = match.group(1), match.group(2)
+            self._link_counter += 1
+            link_tag = f"md_link_{self._link_counter}"
+            self.tag_configure(link_tag, foreground="#00e5ff", underline=True, font=self._font_bold)
+            self.tag_bind(link_tag, "<Enter>", lambda e: self.configure(cursor="hand2"))
+            self.tag_bind(link_tag, "<Leave>", lambda e: self.configure(cursor="arrow"))
+            self.tag_bind(link_tag, "<Button-1>", lambda e, u=url: webbrowser.open(u))
+            self.insert("end", label, self._normalize_style_tags(active_tags) + (link_tag,))
+        elif kind == "bold_italic":
+            inner = match.group(2) if match.group(2) is not None else match.group(3)
+            self._emit_styled_span(inner, active_tags + ("bold", "italic"))
+        elif kind == "bold":
+            inner = match.group(2) if match.group(2) is not None else match.group(3)
+            self._emit_styled_span(inner, active_tags + ("bold",))
+        elif kind == "italic":
+            inner = match.group(2) if match.group(2) is not None else match.group(3)
+            self._emit_styled_span(inner, active_tags + ("italic",))
+
+        if match.end() < len(text):
+            self._emit_styled_span(text[match.end():], active_tags)
+
+    @staticmethod
+    def _normalize_style_tags(tags: tuple) -> tuple:
+        tag_set = set(tags)
+        out = [t for t in tags if t not in ("bold", "italic", "bold_italic")]
+        if ("bold" in tag_set and "italic" in tag_set) or "bold_italic" in tag_set:
+            out.append("bold_italic")
+        elif "bold" in tag_set:
+            out.append("bold")
+        elif "italic" in tag_set:
+            out.append("italic")
+        return tuple(out)
+
+    def _render_markdown(self):
+        self.configure(state="normal")
+        self.delete("1.0", "end")
+        self._logical_lines = []
+
+        raw = self._raw_markdown.replace("\r\n", "\n").strip("\n")
+        lines = raw.split("\n")
+
+        in_code_block = False
+        code_buffer = []
+        first_visual_line = True
+
+        def emit_newline():
+            nonlocal first_visual_line
+            if not first_visual_line:
+                self.insert("end", "\n")
+            first_visual_line = False
+
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if not in_code_block:
+                    in_code_block = True
+                    code_buffer = []
+                else:
+                    in_code_block = False
+                    code_txt = "\n".join(code_buffer)
+                    if code_txt:
+                        emit_newline()
+                        self.insert("end", code_txt, ("code_block",))
+                        self._logical_lines.extend(code_buffer)
+                    code_buffer = []
+                continue
+
+            if in_code_block:
+                code_buffer.append(line)
+                continue
+
+            emit_newline()
+
+            if not stripped:
+                self._logical_lines.append("")
+                continue
+
+            if self._HR_RE.match(stripped):
+                hr_str = "────────────────────────"
+                self.insert("end", hr_str, ("hr",))
+                self._logical_lines.append(hr_str)
+                continue
+
+            m_h = self._HEADING_RE.match(line)
+            if m_h:
+                level = len(m_h.group(1))
+                h_txt = m_h.group(2).strip()
+                h_tag = "h1" if level == 1 else ("h2" if level == 2 else "h3")
+                start_idx = self.index("end-1c")
+                self._emit_styled_span(h_txt, (h_tag,))
+                self.tag_add(h_tag, start_idx, "end-1c")
+                self._logical_lines.append(self._strip_inline_markers(h_txt) + "    ")
+                continue
+
+            m_q = self._QUOTE_RE.match(line)
+            if m_q:
+                q_txt = m_q.group(1)
+                self.insert("end", "▎ ", ("quote_bar",))
+                self._emit_styled_span(q_txt, ("quote_text",))
+                self._logical_lines.append("▎ " + self._strip_inline_markers(q_txt))
+                continue
+
+            m_bul = self._BULLET_RE.match(line)
+            if m_bul:
+                indent_spaces = "  " * (len(m_bul.group(1)) // 2)
+                item_txt = m_bul.group(2)
+                prefix = f"{indent_spaces}• "
+                self.insert("end", prefix, ("bullet_prefix", "list_item"))
+                self._emit_styled_span(item_txt, ("list_item",))
+                self._logical_lines.append(prefix + self._strip_inline_markers(item_txt))
+                continue
+
+            m_num = self._NUMBERED_RE.match(line)
+            if m_num:
+                indent_spaces = "  " * (len(m_num.group(1)) // 2)
+                num_lbl = m_num.group(2)
+                item_txt = m_num.group(3)
+                prefix = f"{indent_spaces}{num_lbl} "
+                self.insert("end", prefix, ("bullet_prefix", "list_item"))
+                self._emit_styled_span(item_txt, ("list_item",))
+                self._logical_lines.append(prefix + self._strip_inline_markers(item_txt))
+                continue
+
+            self._emit_styled_span(line, ())
+            self._logical_lines.append(self._strip_inline_markers(line))
+
+        # Flush unclosed code block if the AI forgot the closing fence
+        if in_code_block and code_buffer:
+            emit_newline()
+            self.insert("end", "\n".join(code_buffer), ("code_block",))
+            self._logical_lines.extend(code_buffer)
+
+        self.configure(state="disabled")
+
+    @classmethod
+    def _strip_inline_markers(cls, text: str) -> str:
+        s = cls._LINK_RE.sub(r"\1", text)
+        s = re.sub(r"(\*\*\*|___|\*\*|__|`)", "", s)
+        s = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"\1", s)
+        s = re.sub(r"(?<!\w)_([^_\n]+?)_(?!\w)", r"\1", s)
+        return s
+
+    def _recompute_geometry(self):
+        wrap_px_scaled = max(140, int(round(self._wrap_px * self._scale)))
+        char_px = max(5, self._font_normal.measure("n"))
+
+        longest_px = 30
+        for ln in self._logical_lines:
+            w = self._font_bold.measure(ln)
+            if w > longest_px:
+                longest_px = w
+
+        # Hug short messages tightly while capping wide paragraphs at wrap_px_scaled
+        target_px = min(max(longest_px + int(14 * self._scale), char_px * 4), wrap_px_scaled)
+        char_w = max(4, int(math.ceil(target_px / char_px)))
+
+        avail_line_px = max(40, char_w * char_px - int(6 * self._scale))
+        est_lines = 0
+        for ln in (self._logical_lines or [""]):
+            if not ln:
+                est_lines += 1
+            else:
+                ln_px = self._font_bold.measure(ln)
+                est_lines += max(1, int(math.ceil(ln_px / avail_line_px)))
+
+        self.configure(width=char_w, height=max(1, est_lines))
+        self.after(20, self._sync_exact_display_lines)
+
+    def _sync_exact_display_lines(self):
+        try:
+            if not self.winfo_exists():
+                return
+            res = self.count("1.0", "end-1c", "displaylines")
+            if res and res[0] is not None:
+                # count("1.0", "end-1c", "displaylines") returns newlines/wraps BEFORE the last line, so total = res[0] + 1
+                exact_h = max(1, int(res[0]) + 1)
+                if int(self.cget("height")) != exact_h:
+                    self.configure(height=exact_h)
+        except Exception:
+            pass
+
+    def set_font_size(self, pt_size: int):
+        self._pt_size = max(10, min(22, int(pt_size or 13)))
+        self._update_fonts_in_place()
+        self._recompute_geometry()
+
+    def set_wrap_px(self, wrap_px: int):
+        self._wrap_px = max(160, int(wrap_px or 550))
+        self._recompute_geometry()
+
+    def _on_mousewheel(self, event):
+        if self._scroll_canvas is not None:
+            try:
+                units = int(-1 * (event.delta / 120))
+                if units != 0:
+                    self._scroll_canvas.yview_scroll(units, "units")
+                return "break"
+            except Exception:
+                pass
+        return None
+
 class ImageToModelWindow(ctk.CTkToplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("Image-to-model (Tripo3D API)")
+        self.title("Image to model (Trippo 3d)")
         self.geometry("900x600")
-        self.resizable(False, False)
+        self.minsize(520, 420)
+        self.resizable(True, True)
         
         # Ensure it appears on top and holds focus
         self.transient(parent)
@@ -109,7 +497,12 @@ class ImageToModelWindow(ctk.CTkToplevel):
         self.preview_frame.pack(fill="x", pady=(0, 15))
         self.preview_frame.pack_propagate(False)
         
-        self.lbl_preview = ctk.CTkLabel(self.preview_frame, text="📷 Clic para adjuntar imagen\n(Soporta PNG, JPG, WEBP)", font=("Segoe UI", 11, "italic"), text_color="#718093")
+        self.lbl_preview = ctk.CTkLabel(
+            self.preview_frame,
+            text="📷 Clic para adjuntar boceto con crayón, imagen o blueprint\n(Soporta PNG, JPG, WEBP)",
+            font=("Segoe UI", 11, "italic"),
+            text_color="#718093"
+        )
         self.lbl_preview.pack(expand=True)
         
         # Bind preview box to open file picker
@@ -134,22 +527,35 @@ class ImageToModelWindow(ctk.CTkToplevel):
         self.progress_bar.set(0)
         self.progress_bar.pack(fill="x", pady=(0, 10))
         
-        # RIGHT PANEL (List of Models)
+        # RIGHT PANEL (3D Interactive Preview + List of Models)
+        self.selected_model_path = None
+        self._model_card_refs = []
+
         right_f = ctk.CTkFrame(self, fg_color="#0b132b", border_width=1, border_color="#1c2541")
         right_f.grid(row=0, column=1, sticky="nsew", padx=15, pady=15)
         right_f.grid_columnconfigure(0, weight=1)
-        right_f.grid_rowconfigure(0, weight=0) # Header
-        right_f.grid_rowconfigure(1, weight=1) # Scroll list
-        right_f.grid_rowconfigure(2, weight=0) # Bottom buttons
+        right_f.grid_rowconfigure(0, weight=0)  # Header
+        right_f.grid_rowconfigure(1, weight=0)  # 3D Preview Viewport
+        right_f.grid_rowconfigure(2, weight=1)  # Scroll list
+        right_f.grid_rowconfigure(3, weight=0)  # Bottom buttons
         right_f.pack_propagate(False)
         
         # Right Header
         lbl_r_title = ctk.CTkLabel(right_f, text="MODELOS GENERADOS", font=("Segoe UI", 16, "bold"), text_color="#00ffcc")
-        lbl_r_title.grid(row=0, column=0, sticky="w", padx=20, pady=(20, 10))
+        lbl_r_title.grid(row=0, column=0, sticky="w", padx=20, pady=(18, 8))
+
+        # Interactive 3D Preview with Fullscreen Window Button
+        self.viewer_3d = Interactive3DPreview(
+            right_f,
+            height=215,
+            show_fullscreen_btn=True,
+            fullscreen_parent=self
+        )
+        self.viewer_3d.grid(row=1, column=0, sticky="ew", padx=15, pady=(0, 10))
         
         # Scrollable container for items
         self.scroll_models = ctk.CTkScrollableFrame(right_f, fg_color="#03071e", border_width=1, border_color="#1c2541")
-        self.scroll_models.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 15))
+        self.scroll_models.grid(row=2, column=0, sticky="nsew", padx=15, pady=(0, 12))
         self.scroll_models.grid_columnconfigure(0, weight=1)
         
         # Bottom control to open models folder
@@ -158,7 +564,7 @@ class ImageToModelWindow(ctk.CTkToplevel):
             fg_color="#1c2541", hover_color="#3a0ca3", text_color="#ffffff",
             height=30, command=self.open_models_directory
         )
-        self.btn_open_folder.grid(row=2, column=0, sticky="ew", padx=15, pady=15)
+        self.btn_open_folder.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 15))
         
         # Initial render of models
         self.refresh_models_list()
@@ -187,55 +593,101 @@ class ImageToModelWindow(ctk.CTkToplevel):
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo abrir el directorio: {e}")
             
+    def select_and_preview_model(self, filepath):
+        if not filepath or not os.path.exists(filepath):
+            return
+        self.selected_model_path = filepath
+        for p, card_w in self._model_card_refs:
+            try:
+                if card_w.winfo_exists():
+                    card_w.configure(border_color="#00e5ff" if p == filepath else "#1c2541")
+            except Exception:
+                pass
+        self.viewer_3d.load_model(filepath, up_axis="auto")
+
     def refresh_models_list(self):
         # Clear list
         for w in self.scroll_models.winfo_children():
             w.destroy()
-            
-        # Get glb files
+        self._model_card_refs = []
+
         import glob, time
-        files = glob.glob(os.path.join(self.models_dir, "*.glb"))
-        
+        # Discover per-model subfolders (models/<nombre>/*.glb) + legacy flat models/*.glb
+        sub_glbs = [
+            p for p in glob.glob(os.path.join(self.models_dir, "*", "*.glb"))
+            if not os.path.exists(os.path.splitext(p)[0] + ".step")
+        ]
+        flat_glbs = glob.glob(os.path.join(self.models_dir, "*.glb"))
+        files = list({os.path.normcase(os.path.abspath(p)): p for p in (sub_glbs + flat_glbs)}.values())
+
         # Sort by modification time (newest first)
         files.sort(key=os.path.getmtime, reverse=True)
-        
+
         if not files:
             lbl_empty = ctk.CTkLabel(
-                self.scroll_models, 
-                text="No hay modelos generados en la carpeta.", 
+                self.scroll_models,
+                text="No hay modelos 3D generados en la carpeta.",
                 font=("Segoe UI", 11, "italic"),
                 text_color="#718093"
             )
             lbl_empty.pack(pady=40)
             return
-            
+
+        if self.selected_model_path is None or not os.path.exists(self.selected_model_path):
+            self.selected_model_path = files[0]
+            self.after(50, lambda p=files[0]: self.viewer_3d.load_model(p, up_axis="auto"))
+
         for path in files:
-            name = os.path.basename(path)
+            parent_folder = os.path.dirname(path)
+            is_subfolder = os.path.abspath(parent_folder) != os.path.abspath(self.models_dir)
+            display_name = os.path.basename(parent_folder) if is_subfolder else os.path.basename(path)
             size_kb = os.path.getsize(path) / 1024.0
             mtime = os.path.getmtime(path)
-            date_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
-            
-            card = ctk.CTkFrame(self.scroll_models, fg_color="#0b132b", border_width=1, border_color="#1c2541", height=50)
+            date_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+            is_sel = (path == self.selected_model_path)
+
+            card = ctk.CTkFrame(
+                self.scroll_models,
+                fg_color="#0b132b",
+                border_width=1,
+                border_color="#00e5ff" if is_sel else "#1c2541",
+                height=54,
+                cursor="hand2"
+            )
             card.pack(fill="x", pady=4, padx=5)
             card.pack_propagate(False)
-            
-            info_f = ctk.CTkFrame(card, fg_color="transparent")
+            self._model_card_refs.append((path, card))
+
+            info_f = ctk.CTkFrame(card, fg_color="transparent", cursor="hand2")
             info_f.pack(side="left", fill="both", expand=True, padx=10, pady=5)
-            
-            lbl_name = ctk.CTkLabel(info_f, text=name, font=("Segoe UI", 12, "bold"), text_color="#ffffff")
+
+            lbl_name = ctk.CTkLabel(info_f, text=display_name, font=("Segoe UI", 12, "bold"), text_color="#ffffff", cursor="hand2")
             lbl_name.pack(anchor="w")
-            
-            lbl_info = ctk.CTkLabel(info_f, text=f"{date_str} | {size_kb:.1f} KB", font=("Consolas", 9), text_color="#718093")
+
+            lbl_info = ctk.CTkLabel(info_f, text=f"{date_str} | {size_kb:.1f} KB", font=("Consolas", 9), text_color="#718093", cursor="hand2")
             lbl_info.pack(anchor="w")
-            
-            # Action button to open GLB (with default viewer)
+
+            for clickable in (card, info_f, lbl_name, lbl_info):
+                clickable.bind("<Button-1>", lambda e, p=path: self.select_and_preview_model(p))
+
+            btns_f = ctk.CTkFrame(card, fg_color="transparent")
+            btns_f.pack(side="right", padx=8, pady=12)
+
+            if is_subfolder:
+                ctk.CTkButton(
+                    btns_f, text="📁", font=("Segoe UI", 10),
+                    fg_color="#1c2541", hover_color="#3a0ca3", text_color="#ffffff",
+                    width=30, height=24,
+                    command=lambda d=parent_folder: self.open_model_file(d)
+                ).pack(side="left", padx=2)
+
             btn_play = ctk.CTkButton(
-                card, text="Abrir", font=("Segoe UI", 10, "bold"),
+                btns_f, text="Abrir", font=("Segoe UI", 10, "bold"),
                 fg_color="#00ffcc", hover_color="#00b894", text_color="#03070e",
-                width=60, height=24,
+                width=54, height=24,
                 command=lambda p=path: self.open_model_file(p)
             )
-            btn_play.pack(side="right", padx=10, pady=13)
+            btn_play.pack(side="left", padx=2)
             
     def open_model_file(self, filepath):
         try:
@@ -385,14 +837,28 @@ class ImageToModelWindow(ctk.CTkToplevel):
             if dl_resp.status_code != 200:
                 raise Exception(f"Error al descargar el modelo GLB: HTTP {dl_resp.status_code}")
                 
-            save_path = os.path.join(self.models_dir, f"{proj_name}.glb")
+            # Create dedicated subfolder inside models/ (e.g. models/soporte de celular/)
+            folder_clean = re.sub(r'[<>:"/\\|?*]+', "", proj_name).strip(" ._") or "modelo_3d"
+            file_slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", folder_clean).strip("_") or "modelo_3d"
+            model_subdir = os.path.join(self.models_dir, folder_clean)
+            os.makedirs(model_subdir, exist_ok=True)
+
+            save_path = os.path.join(model_subdir, f"{file_slug}.glb")
             with open(save_path, "wb") as f_out:
                 f_out.write(dl_resp.content)
+            try:
+                import shutil
+                ref_ext = os.path.splitext(image_path)[1].lower() or ".png"
+                shutil.copy2(image_path, os.path.join(model_subdir, f"referencia{ref_ext}"))
+            except Exception:
+                pass
                 
             # 5. Done!
             self.update_status("¡Conversión completada con éxito!", 1.0)
+            self.selected_model_path = save_path
             self.after(0, self.refresh_models_list)
-            self.after(0, lambda: messagebox.showinfo("Tripo3D", f"¡Modelo '{proj_name}.glb' creado y descargado con éxito en la carpeta de proyectos!"))
+            self.after(60, lambda p=save_path: self.select_and_preview_model(p))
+            self.after(0, lambda: messagebox.showinfo("Tripo3D", f"¡Modelo '{folder_clean}' creado con éxito en models/{folder_clean}/!"))
             
         except Exception as e:
             self.update_status("Error en el proceso.", 0.0)
@@ -405,6 +871,510 @@ class ImageToModelWindow(ctk.CTkToplevel):
     def update_status(self, text, progress_val):
         self.after(0, lambda: self.status_lbl.configure(text=f"Estado: {text}"))
         self.after(0, lambda: self.progress_bar.set(progress_val))
+
+
+class ImageToCADWindow(ctk.CTkToplevel):
+    """
+    Aplicación nativa 'Image to model (CAD)' con interfaz gemela a 'Image to model (Trippo 3d)'.
+    Transforma bocetos a crayón, dibujos, blueprints o especificaciones en modelos CAD paramétricos
+    (.STEP, .STL, .GLB y plano técnico de 4 vistas), operable tanto por el usuario como autónomamente por J.A.R.V.I.S.
+    """
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Image to model (CAD)")
+        self.geometry("950x650")
+        self.minsize(640, 480)
+        self.resizable(True, True)
+
+        # Bring cleanly to foreground without modal grab deadlock so J.A.R.V.I.S. ComputerAgent can operate it freely
+        self.lift()
+        self.focus_force()
+        try:
+            self.attributes("-topmost", True)
+            self.after(350, lambda: self.winfo_exists() and self.attributes("-topmost", False))
+        except Exception:
+            pass
+
+        self.image_path = None
+        self.generating = False
+        self.selected_step_path = None
+        self._cad_card_refs = []
+
+        self.models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+        self.legacy_cad_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cad_models")
+        os.makedirs(self.models_dir, exist_ok=True)
+
+        # Layout splits: 2 columns matching ImageToModelWindow (Trippo 3d)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        # ==========================================
+        # LEFT PANEL (Inputs & Creation — Tripo style)
+        # ==========================================
+        left_f = ctk.CTkFrame(self, fg_color="#0b132b", border_width=1, border_color="#1c2541")
+        left_f.grid(row=0, column=0, sticky="nsew", padx=15, pady=15)
+        left_f.grid_columnconfigure(0, weight=1)
+        left_f.pack_propagate(False)
+
+        hdr_row = ctk.CTkFrame(left_f, fg_color="transparent")
+        hdr_row.pack(fill="x", padx=20, pady=(18, 6))
+        ctk.CTkLabel(
+            hdr_row,
+            text="NÚCLEO CAD PARAMÉTRICO",
+            font=("Segoe UI", 16, "bold"),
+            text_color="#00ffcc"
+        ).pack(side="left")
+        ctk.CTkLabel(
+            hdr_row,
+            text="STEP • STL • GLB",
+            font=("Consolas", 10, "bold"),
+            text_color="#00e5ff"
+        ).pack(side="right", pady=2)
+
+        form_f = ctk.CTkFrame(left_f, fg_color="transparent")
+        form_f.pack(fill="both", expand=True, padx=20, pady=(0, 15))
+
+        # 1. Model Name Entry
+        ctk.CTkLabel(form_f, text="Nombre del Modelo:", font=("Segoe UI", 11), text_color="#a5b1c2").pack(anchor="w", pady=(4, 2))
+        self.ent_name = ctk.CTkEntry(form_f, placeholder_text="ej. soporte_celular")
+        self.ent_name.pack(fill="x", pady=(0, 8))
+
+        # 2. Specifications / Dimensions Entry
+        ctk.CTkLabel(
+            form_f,
+            text="Especificaciones / Medidas en mm (ej. soporte de celular, ángulos, grosor):",
+            font=("Segoe UI", 11),
+            text_color="#a5b1c2"
+        ).pack(anchor="w", pady=(2, 2))
+        self.ent_specs = ctk.CTkEntry(
+            form_f,
+            placeholder_text="ej. Soporte de celular 80mm ancho, ranura 15mm, ángulo 65° con pasacables"
+        )
+        self.ent_specs.pack(fill="x", pady=(0, 8))
+
+        # 3. Reference Sketch / Crayon Drawing / Image / Blueprint Box
+        ctk.CTkLabel(
+            form_f,
+            text="Boceto de Referencia (Crayón, Dibujo, Imagen o Blueprint):",
+            font=("Segoe UI", 11),
+            text_color="#a5b1c2"
+        ).pack(anchor="w", pady=(2, 2))
+
+        self.preview_frame = ctk.CTkFrame(form_f, fg_color="#03071e", border_width=1, border_color="#3a0ca3", height=145)
+        self.preview_frame.pack(fill="x", pady=(0, 6))
+        self.preview_frame.pack_propagate(False)
+
+        self.lbl_preview = ctk.CTkLabel(
+            self.preview_frame,
+            text="🖍️ Clic para adjuntar boceto con crayón, imagen o blueprint\n(Soporta PNG, JPG, WEBP — Opcional si describes la pieza arriba)",
+            font=("Segoe UI", 11, "italic"),
+            text_color="#718093",
+            justify="center"
+        )
+        self.lbl_preview.pack(expand=True)
+
+        self.preview_frame.bind("<Button-1>", lambda e: self.select_image())
+        self.lbl_preview.bind("<Button-1>", lambda e: self.select_image())
+
+        # Quick Sketch Bar (Path input + From Chat + Paste Clipboard + Clear)
+        quick_bar = ctk.CTkFrame(form_f, fg_color="transparent")
+        quick_bar.pack(fill="x", pady=(0, 10))
+
+        self.ent_img_path = ctk.CTkEntry(
+            quick_bar,
+            placeholder_text="Ruta opcional de boceto/imagen...",
+            height=28,
+            font=("Segoe UI", 10)
+        )
+        self.ent_img_path.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.ent_img_path.bind("<Return>", lambda e: self.load_image_from_path(self.ent_img_path.get().strip()))
+        self.ent_img_path.bind("<FocusOut>", lambda e: self.load_image_from_path(self.ent_img_path.get().strip(), silent=True))
+
+        has_chat_img = bool(
+            (getattr(self.parent, "attached_image_path", None) and os.path.exists(self.parent.attached_image_path))
+            or (getattr(self.parent, "last_image_path", None) and os.path.exists(self.parent.last_image_path))
+        )
+        self.btn_from_chat = ctk.CTkButton(
+            quick_bar,
+            text="📎 Del Chat",
+            font=("Segoe UI", 10, "bold"),
+            width=78,
+            height=28,
+            fg_color="#00a8ff" if has_chat_img else "#1c2541",
+            hover_color="#00c0ff",
+            text_color="#ffffff",
+            command=self.use_chat_sketch
+        )
+        self.btn_from_chat.pack(side="left", padx=2)
+
+        self.btn_paste_clip = ctk.CTkButton(
+            quick_bar,
+            text="📋 Pegar",
+            font=("Segoe UI", 10, "bold"),
+            width=66,
+            height=28,
+            fg_color="#1c2541",
+            hover_color="#3a0ca3",
+            text_color="#ffffff",
+            command=self.paste_sketch_from_clipboard
+        )
+        self.btn_paste_clip.pack(side="left", padx=(2, 0))
+
+        # 4. Create CAD Model Button (Tripo twin style)
+        self.btn_create = ctk.CTkButton(
+            form_f,
+            text="Crear Modelo CAD",
+            font=("Segoe UI", 13, "bold"),
+            fg_color="#00ffcc",
+            hover_color="#00b894",
+            text_color="#03071e",
+            height=38,
+            command=self.start_generation
+        )
+        self.btn_create.pack(fill="x", pady=(4, 10))
+
+        # 5. Status & Progress Bar
+        self.status_lbl = ctk.CTkLabel(
+            form_f,
+            text="Estado: Listo",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#a5b1c2",
+            wraplength=390,
+            justify="left"
+        )
+        self.status_lbl.pack(anchor="w", pady=(2, 3))
+
+        self.progress_bar = ctk.CTkProgressBar(form_f, progress_color="#00ffcc", fg_color="#1c2541")
+        self.progress_bar.set(0)
+        self.progress_bar.pack(fill="x", pady=(0, 6))
+
+        # ==========================================
+        # RIGHT PANEL (Blueprint Preview + Generated CAD Models)
+        # ==========================================
+        right_f = ctk.CTkFrame(self, fg_color="#0b132b", border_width=1, border_color="#1c2541")
+        right_f.grid(row=0, column=1, sticky="nsew", padx=15, pady=15)
+        right_f.grid_columnconfigure(0, weight=1)
+        right_f.grid_rowconfigure(0, weight=0)  # Header
+        right_f.grid_rowconfigure(1, weight=0)  # Blueprint preview card
+        right_f.grid_rowconfigure(2, weight=1)  # Scroll list
+        right_f.grid_rowconfigure(3, weight=0)  # Folder button
+        right_f.pack_propagate(False)
+
+        ctk.CTkLabel(
+            right_f,
+            text="MODELOS CAD GENERADOS",
+            font=("Segoe UI", 16, "bold"),
+            text_color="#00ffcc"
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(18, 8))
+
+        # Interactive 3D Preview Viewport + Fullscreen Button (replaces static sketch/blueprint up top)
+        self.viewer_3d = Interactive3DPreview(
+            right_f,
+            height=215,
+            show_fullscreen_btn=True,
+            fullscreen_parent=self
+        )
+        self.viewer_3d.grid(row=1, column=0, sticky="ew", padx=15, pady=(0, 10))
+
+        # Scrollable list of CAD parts
+        self.scroll_models = ctk.CTkScrollableFrame(right_f, fg_color="#03071e", border_width=1, border_color="#1c2541")
+        self.scroll_models.grid(row=2, column=0, sticky="nsew", padx=15, pady=(0, 12))
+        self.scroll_models.grid_columnconfigure(0, weight=1)
+
+        self.btn_open_folder = ctk.CTkButton(
+            right_f,
+            text="📁 Abrir Carpeta de Modelos",
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#1c2541",
+            hover_color="#3a0ca3",
+            text_color="#ffffff",
+            height=30,
+            command=self.open_models_directory
+        )
+        self.btn_open_folder.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 15))
+
+        # Auto-preload sketch only if attached in the active chat turn or draft
+        active_sketch = getattr(self.parent, "attached_image_path", None) or getattr(self.parent, "_turn_image_path", None)
+        if active_sketch and os.path.exists(active_sketch):
+            self.load_image_from_path(active_sketch, silent=True)
+
+        self.refresh_models_list()
+
+    def load_image_from_path(self, path: str, silent: bool = False):
+        clean_p = str(path or "").strip().strip('"')
+        if not clean_p:
+            self.image_path = None
+            return False
+        if not os.path.exists(clean_p):
+            if not silent:
+                messagebox.showerror("Archivo no encontrado", f"No existe la imagen en:\n{clean_p}")
+            return False
+        self.image_path = clean_p
+        self.ent_img_path.delete(0, "end")
+        self.ent_img_path.insert(0, clean_p)
+        try:
+            pil_img = Image.open(clean_p)
+            pil_img.thumbnail((230, 125))
+            self.photo = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=pil_img.size)
+            self.lbl_preview.configure(image=self.photo, text="")
+        except Exception:
+            self.lbl_preview.configure(image=None, text=f"📎 {os.path.basename(clean_p)}")
+        return True
+
+    def select_image(self):
+        if self.generating:
+            return
+        path = filedialog.askopenfilename(
+            title="Seleccionar Boceto, Dibujo a Crayón, Imagen o Blueprint",
+            filetypes=[("Archivos de Imagen", "*.png *.jpg *.jpeg *.webp *.bmp")]
+        )
+        if path:
+            self.load_image_from_path(path)
+
+    def use_chat_sketch(self):
+        if self.generating:
+            return
+        candidate = (
+            getattr(self.parent, "attached_image_path", None)
+            or getattr(self.parent, "last_image_path", None)
+        )
+        if candidate and os.path.exists(candidate):
+            self.load_image_from_path(candidate)
+            self.update_status(f"Boceto cargado desde el chat: {os.path.basename(candidate)}", 0.0)
+        else:
+            self.update_status("No hay imagen adjunta reciente en el chat.", 0.0)
+
+    def paste_sketch_from_clipboard(self):
+        if self.generating:
+            return
+        try:
+            from PIL import ImageGrab
+            clip = ImageGrab.grabclipboard()
+            if isinstance(clip, Image.Image):
+                os.makedirs(self.parent.images_dir, exist_ok=True)
+                save_p = os.path.join(self.parent.images_dir, f"boceto_clip_{time.strftime('%Y%m%d_%H%M%S')}.png")
+                clip.save(save_p)
+                self.load_image_from_path(save_p)
+                self.update_status("Boceto pegado desde el portapapeles.", 0.0)
+            elif isinstance(clip, list) and clip and os.path.exists(str(clip[0])):
+                self.load_image_from_path(str(clip[0]))
+            else:
+                self.update_status("El portapapeles no contiene una imagen.", 0.0)
+        except Exception as ex:
+            self.update_status(f"No se pudo leer el portapapeles: {ex}", 0.0)
+
+    def select_and_preview_cad_model(self, step_path: str):
+        if not step_path or not os.path.exists(step_path):
+            return
+        self.selected_step_path = step_path
+        for sp, card_w in self._cad_card_refs:
+            try:
+                if card_w.winfo_exists():
+                    card_w.configure(border_color="#00e5ff" if sp == step_path else "#1c2541")
+            except Exception:
+                pass
+        base_no_ext = os.path.splitext(step_path)[0]
+        mesh_file = f"{base_no_ext}.glb" if os.path.exists(f"{base_no_ext}.glb") else f"{base_no_ext}.stl"
+        if os.path.exists(mesh_file):
+            self.viewer_3d.load_model(mesh_file, up_axis="Z")
+
+    def open_models_directory(self):
+        try:
+            os.startfile(self.models_dir)
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir el directorio de modelos: {e}")
+
+    def open_model_file(self, filepath):
+        try:
+            if filepath and os.path.exists(filepath):
+                os.startfile(filepath)
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir el archivo CAD: {e}")
+
+    def refresh_models_list(self):
+        for w in self.scroll_models.winfo_children():
+            w.destroy()
+        self._cad_card_refs = []
+
+        import glob
+        # Discover per-model subfolders inside models/ (e.g. models/soporte de celular/*.step) + legacy cad_models
+        candidates = (
+            glob.glob(os.path.join(self.models_dir, "*", "*.step"))
+            + glob.glob(os.path.join(self.models_dir, "*.step"))
+            + (glob.glob(os.path.join(self.legacy_cad_dir, "*", "*.step")) if os.path.exists(self.legacy_cad_dir) else [])
+            + (glob.glob(os.path.join(self.legacy_cad_dir, "*.step")) if os.path.exists(self.legacy_cad_dir) else [])
+        )
+        step_files = list({os.path.normcase(os.path.abspath(p)): p for p in candidates}.values())
+        step_files.sort(key=os.path.getmtime, reverse=True)
+
+        if not step_files:
+            ctk.CTkLabel(
+                self.scroll_models,
+                text="No hay modelos CAD generados aún.\nAdjunta un boceto o escribe las medidas y pulsa 'Crear Modelo CAD'.",
+                font=("Segoe UI", 11, "italic"),
+                text_color="#718093",
+                justify="center"
+            ).pack(pady=35)
+            return
+
+        # Auto-select and show 3D preview of newest model if none selected yet
+        if self.selected_step_path is None or not os.path.exists(self.selected_step_path):
+            self.selected_step_path = step_files[0]
+            self.after(50, lambda sp=step_files[0]: self.select_and_preview_cad_model(sp))
+
+        for step_path in step_files:
+            base_no_ext = os.path.splitext(step_path)[0]
+            parent_folder = os.path.dirname(step_path)
+            is_subfolder = os.path.abspath(parent_folder) not in (
+                os.path.abspath(self.models_dir),
+                os.path.abspath(self.legacy_cad_dir),
+            )
+            part_title = os.path.basename(parent_folder) if is_subfolder else os.path.basename(base_no_ext)
+            stl_p = f"{base_no_ext}.stl"
+            bp_p = f"{base_no_ext}_blueprint.png"
+            is_sel = (step_path == self.selected_step_path)
+
+            size_kb = os.path.getsize(step_path) / 1024.0
+            mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(step_path)))
+
+            card = ctk.CTkFrame(
+                self.scroll_models,
+                fg_color="#0b132b",
+                border_width=1,
+                border_color="#00e5ff" if is_sel else "#1c2541",
+                height=56,
+                cursor="hand2"
+            )
+            card.pack(fill="x", pady=4, padx=5)
+            card.pack_propagate(False)
+            self._cad_card_refs.append((step_path, card))
+
+            info_f = ctk.CTkFrame(card, fg_color="transparent", cursor="hand2")
+            info_f.pack(side="left", fill="both", expand=True, padx=10, pady=5)
+
+            lbl_n = ctk.CTkLabel(info_f, text=part_title, font=("Segoe UI", 12, "bold"), text_color="#ffffff", cursor="hand2")
+            lbl_n.pack(anchor="w")
+
+            lbl_meta = ctk.CTkLabel(info_f, text=f"{mtime_str} | STEP {size_kb:.0f} KB", font=("Consolas", 9), text_color="#718093", cursor="hand2")
+            lbl_meta.pack(anchor="w")
+
+            # Clicking anywhere on the model card previews its 3D model up top!
+            for clickable in (card, info_f, lbl_n, lbl_meta):
+                clickable.bind("<Button-1>", lambda e, sp=step_path: self.select_and_preview_cad_model(sp))
+
+            btns_f = ctk.CTkFrame(card, fg_color="transparent")
+            btns_f.pack(side="right", padx=6, pady=12)
+
+            if is_subfolder:
+                ctk.CTkButton(
+                    btns_f, text="📁", font=("Segoe UI", 10),
+                    fg_color="#1c2541", hover_color="#3a0ca3", text_color="#ffffff",
+                    width=28, height=24,
+                    command=lambda d=parent_folder: self.open_model_file(d)
+                ).pack(side="left", padx=2)
+
+            if os.path.exists(bp_p):
+                ctk.CTkButton(
+                    btns_f, text="Plano", font=("Segoe UI", 10, "bold"),
+                    fg_color="#1c2541", hover_color="#00a8ff", text_color="#00e5ff",
+                    width=44, height=24,
+                    command=lambda p=bp_p: self.open_model_file(p)
+                ).pack(side="left", padx=2)
+
+            ctk.CTkButton(
+                btns_f, text="STEP", font=("Segoe UI", 10, "bold"),
+                fg_color="#00e5ff", hover_color="#00a8ff", text_color="#03071e",
+                width=44, height=24,
+                command=lambda p=step_path: self.open_model_file(p)
+            ).pack(side="left", padx=2)
+
+            if os.path.exists(stl_p):
+                ctk.CTkButton(
+                    btns_f, text="STL", font=("Segoe UI", 10, "bold"),
+                    fg_color="#ffb300", hover_color="#ffa000", text_color="#03071e",
+                    width=40, height=24,
+                    command=lambda p=stl_p: self.open_model_file(p)
+                ).pack(side="left", padx=2)
+
+    def start_generation(self):
+        if self.generating:
+            return
+
+        proj_name = self.ent_name.get().strip()
+        specs_txt = self.ent_specs.get().strip()
+        typed_path = self.ent_img_path.get().strip()
+
+        if typed_path and typed_path != (self.image_path or ""):
+            self.load_image_from_path(typed_path, silent=True)
+
+        if not proj_name:
+            proj_name = f"pieza_cad_{time.strftime('%H%M%S')}"
+            self.ent_name.insert(0, proj_name)
+
+        if not specs_txt and not self.image_path:
+            self.update_status("⚠️ Adjunta un boceto/imagen o escribe las especificaciones de la pieza.", 0.0)
+            return
+
+        self.generating = True
+        self.btn_create.configure(state="disabled", text="PROCESANDO CAD...")
+        self.update_status("Iniciando motor CAD paramétrico...", 0.08)
+
+        threading.Thread(
+            target=self.generation_worker,
+            args=(proj_name, specs_txt, self.image_path),
+            daemon=True
+        ).start()
+
+    def generation_worker(self, proj_name, specs_txt, sketch_path):
+        try:
+            engine = CADGeneratorEngine(config=self.parent.config, cad_dir=self.models_dir)
+            info = engine.generate_cad(
+                description=specs_txt or f"Modelo CAD mecánico funcional '{proj_name}' basado en el boceto adjunto.",
+                sketch_image_path=sketch_path,
+                model_name=proj_name,
+                status_callback=self.update_status,
+            )
+
+            dims = info["dimensions_mm"]
+            done_msg = (
+                f"✅ ¡Listo! '{info['name']}' ({dims['width_x']}×{dims['depth_y']}×{dims['height_z']} mm) — "
+                f"Guardado en models/{info['name']}/"
+            )
+
+            def _on_ui_success():
+                self.status_lbl.configure(text=f"Estado: {done_msg}", text_color="#2ed573")
+                self.progress_bar.set(1.0)
+                self.selected_step_path = info.get("step_path")
+                self.refresh_models_list()
+                if info.get("step_path"):
+                    self.select_and_preview_cad_model(info["step_path"])
+                self.parent.notify_task_completion(
+                    "✅ Image to model (CAD) — Pieza Lista",
+                    f"Carpeta 'models/{info['name']}/' creada ({dims['width_x']}×{dims['depth_y']}×{dims['height_z']} mm).",
+                    level="success"
+                )
+
+            self.after(0, _on_ui_success)
+
+        except Exception as e:
+            logger.error(f"CAD generation error: {e}")
+            err_short = str(e)
+            if len(err_short) > 130:
+                err_short = err_short[:127] + "..."
+            self.after(0, lambda msg=err_short: self.status_lbl.configure(text=f"Estado: ❌ Error — {msg}", text_color="#ff4757"))
+            self.after(0, lambda: self.progress_bar.set(0.0))
+        finally:
+            self.generating = False
+            self.after(0, lambda: self.btn_create.configure(state="normal", text="Crear Modelo CAD"))
+
+    def update_status(self, text, progress_val):
+        def _upd():
+            if self.winfo_exists():
+                self.status_lbl.configure(text=f"Estado: {text}", text_color="#a5b1c2")
+                self.progress_bar.set(progress_val)
+        self.after(0, _upd)
 
 
 class DomoticaWindow(ctk.CTkToplevel):
@@ -747,7 +1717,8 @@ class SatellitesWindow(ctk.CTkToplevel):
         self.parent = parent
         self.title("Red de Satélites Stark")
         self.geometry("950x650")
-        self.resizable(False, False)
+        self.minsize(540, 420)
+        self.resizable(True, True)
         
         self.transient(parent)
         self.grab_set()
@@ -1233,17 +2204,185 @@ class AddAppWindow(ctk.CTkToplevel):
         self.destroy()
 
 
+class AddScheduleWindow(ctk.CTkToplevel):
+    """Modal Stark para crear manualmente Temporizadores, Recordatorios, Alarmas o Rutinas IA."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Nueva Programación — J.A.R.V.I.S.")
+        self.geometry("520x510")
+        self.minsize(460, 470)
+        self.configure(fg_color="#0a0f1d")
+        self.transient(parent)
+        self.grab_set()
+
+        ctk.CTkLabel(
+            self,
+            text="⏰ NUEVA PROGRAMACIÓN STARK",
+            font=("Segoe UI", 16, "bold"),
+            text_color="#00e5ff"
+        ).pack(anchor="w", padx=22, pady=(18, 10))
+
+        ctk.CTkLabel(self, text="Tipo de programación:", font=("Segoe UI", 12, "bold"), text_color="#a5b1c2").pack(anchor="w", padx=22, pady=(4, 2))
+        self.seg_type = ctk.CTkSegmentedButton(
+            self,
+            values=["⏳ Temporizador", "🔔 Recordatorio", "⏰ Alarma", "🤖 Rutina IA"],
+            selected_color="#00a8ff",
+            command=self._on_type_change
+        )
+        self.seg_type.set("⏳ Temporizador")
+        self.seg_type.pack(fill="x", padx=22, pady=(0, 10))
+
+        ctk.CTkLabel(self, text="Título / Mensaje de aviso:", font=("Segoe UI", 12, "bold"), text_color="#a5b1c2").pack(anchor="w", padx=22, pady=(2, 2))
+        self.ent_title = ctk.CTkEntry(
+            self,
+            placeholder_text="Ej: Revisar la entrega / Rutina matutina de música",
+            fg_color="#080c16",
+            border_color="#1b2538",
+            height=34
+        )
+        self.ent_title.pack(fill="x", padx=22, pady=(0, 10))
+
+        # Timing frame (switches between delay minutes vs HH:MM + repeat)
+        self.time_box = ctk.CTkFrame(self, fg_color="#0e1726", border_width=1, border_color="#1b2538", corner_radius=8)
+        self.time_box.pack(fill="x", padx=22, pady=(0, 10))
+
+        self.row_delay = ctk.CTkFrame(self.time_box, fg_color="transparent")
+        ctk.CTkLabel(self.row_delay, text="En cuántos minutos:", font=("Segoe UI", 12), text_color="#ecf0f1").pack(side="left", padx=(12, 8), pady=10)
+        self.ent_minutes = ctk.CTkEntry(self.row_delay, width=90, fg_color="#080c16", border_color="#1b2538")
+        self.ent_minutes.insert(0, "15")
+        self.ent_minutes.pack(side="left", pady=10)
+        ctk.CTkLabel(self.row_delay, text="min (admite decimales, ej. 0.5 = 30s)", font=("Segoe UI", 10), text_color="#57606f").pack(side="left", padx=8)
+
+        self.row_clock = ctk.CTkFrame(self.time_box, fg_color="transparent")
+        ctk.CTkLabel(self.row_clock, text="Hora (24h HH:MM):", font=("Segoe UI", 12), text_color="#ecf0f1").pack(side="left", padx=(12, 8), pady=10)
+        self.ent_hhmm = ctk.CTkEntry(self.row_clock, width=90, placeholder_text="08:00", fg_color="#080c16", border_color="#1b2538")
+        self.ent_hhmm.insert(0, "08:00")
+        self.ent_hhmm.pack(side="left", pady=10)
+
+        ctk.CTkLabel(self.row_clock, text="Repetir:", font=("Segoe UI", 12), text_color="#ecf0f1").pack(side="left", padx=(14, 6), pady=10)
+        self.opt_repeat = ctk.CTkOptionMenu(
+            self.row_clock,
+            values=["Una vez", "Todos los días", "Lunes a Viernes", "Fines de semana"],
+            width=145
+        )
+        self.opt_repeat.set("Todos los días")
+        self.opt_repeat.pack(side="left", padx=(0, 10), pady=10)
+
+        # Optional autonomous AI command box
+        ctk.CTkLabel(
+            self,
+            text="Acción automática de J.A.R.V.I.S. al activarse (opcional, para Rutinas IA):",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#a5b1c2"
+        ).pack(anchor="w", padx=22, pady=(2, 2))
+        self.txt_ai_cmd = ctk.CTkTextbox(self, height=78, fg_color="#080c16", border_width=1, border_color="#1b2538", font=("Segoe UI", 12))
+        self.txt_ai_cmd.pack(fill="x", padx=22, pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.pack(fill="x", padx=22, pady=(4, 14))
+        ctk.CTkButton(
+            btn_row,
+            text="GUARDAR PROGRAMACIÓN",
+            fg_color="#00a8ff",
+            hover_color="#00c0ff",
+            font=("Segoe UI", 12, "bold"),
+            height=38,
+            command=self._save
+        ).pack(side="right")
+        ctk.CTkButton(
+            btn_row,
+            text="Cancelar",
+            fg_color="#1e272e",
+            hover_color="#2f3640",
+            width=95,
+            height=38,
+            command=self.destroy
+        ).pack(side="right", padx=(0, 8))
+
+        self._on_type_change("⏳ Temporizador")
+
+    def _on_type_change(self, val):
+        self.row_delay.pack_forget()
+        self.row_clock.pack_forget()
+        if "Temporizador" in val:
+            self.row_delay.pack(fill="x")
+        else:
+            self.row_clock.pack(fill="x")
+            if "Recordatorio" in val:
+                self.opt_repeat.set("Una vez")
+            else:
+                self.opt_repeat.set("Todos los días")
+
+    def _save(self):
+        sel = self.seg_type.get()
+        title = self.ent_title.get().strip()
+        ai_cmd = self.txt_ai_cmd.get("1.0", "end").strip()
+        if not title:
+            title = ai_cmd[:60] if ai_cmd else "Aviso de J.A.R.V.I.S."
+
+        rep_map = {
+            "Una vez": "once",
+            "Todos los días": "daily",
+            "Lunes a Viernes": "weekdays",
+            "Fines de semana": "weekends",
+        }
+        if "Temporizador" in sel:
+            try:
+                mins = float(self.ent_minutes.get().strip().replace(",", "."))
+                if mins <= 0:
+                    raise ValueError()
+            except Exception:
+                messagebox.showerror("Valor inválido", "Ingrese un número de minutos mayor a 0.")
+                return
+            self.parent.schedule_manager.add_schedule(
+                title=title,
+                schedule_type="routine" if ai_cmd else "timer",
+                delay_minutes=mins,
+                repeat="once",
+                ai_action_prompt=ai_cmd
+            )
+        else:
+            hhmm = ScheduleManager._normalize_hhmm(self.ent_hhmm.get())
+            if not hhmm:
+                messagebox.showerror("Hora inválida", "Ingrese la hora en formato HH:MM (ej. 08:00 o 18:30).")
+                return
+            stype = "routine" if ("Rutina" in sel or ai_cmd) else ("alarm" if "Alarma" in sel else "reminder")
+            self.parent.schedule_manager.add_schedule(
+                title=title,
+                schedule_type=stype,
+                time_hhmm=hhmm,
+                repeat=rep_map.get(self.opt_repeat.get(), "once"),
+                ai_action_prompt=ai_cmd
+            )
+
+        self.parent.refresh_schedules_list()
+        self.parent.show_toast("Programación guardada")
+        self.destroy()
+
+
 class JarvisApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         
-        # Window properties
+        # Window properties (opens compact at 900x600 with collapsed sidebar; resizable down to 380x420)
         self.title("J.A.R.V.I.S. - Centro de Operaciones Stark")
-        self.geometry("1100x700")
-        self.minsize(950, 600)
+        self.geometry("900x600")
+        self.minsize(380, 420)
+        self._compact_ui_mode = False
+        self._chat_bubble_wrap = 550
+        self._bubble_text_labels = []
         
-        # Load configuration
+        # Load configuration, Permanent User Memory, Persistent Chat History, and Background Schedule Engine
         self.config = load_config()
+        self.chat_font_size = int(self.config.get("font_size", 13) or 13)
+        self.memory_store = UserMemoryStore()
+        self.chat_history_store = ConversationHistoryStore()
+        self._active_ai_signature = None
+        self.schedule_manager = ScheduleManager(on_trigger_callback=self._on_schedule_triggered)
+        self._schedule_countdown_labels = []
+        self.schedule_manager.start()
         
         # State tracking for image input/output & 3D models
         self.attached_image_path = None
@@ -1253,19 +2392,24 @@ class JarvisApp(ctk.CTk):
         os.makedirs(self.images_dir, exist_ok=True)
         os.makedirs(self.models_dir, exist_ok=True)
         
-        # State tracking for Live Talking (real-time voice conversation & TTS)
+        # State tracking for Live Talking & Wake Word ("Jarvis" / "Oye Jarvis")
         self.live_talking_active = False
         self.is_speaking_tts = False
         self.live_turn_busy = False
         self.live_is_capturing = False
         self.live_force_send_event = threading.Event()
+        self.live_manual_force_send = False
+        self.live_wake_active_until = 0.0
         self.live_user_bubble = None
+        self._defer_actions_mode = False
+        self._deferred_action_queue = []
         
         # Autonomous Computer Control Agent (OS Agent)
         self.computer_agent = ComputerAgent(
             config=self.config,
             console_log_callback=self.console_log,
-            confirmation_callback=self.ask_risk_confirmation
+            confirmation_callback=self.ask_risk_confirmation,
+            open_app_callback=lambda app_name: self.open_app_by_name(app_name, notify=False, reuse_existing=True, allow_defer=False)
         )
         self.bind("<Escape>", lambda e: self.abort_computer_control())
         
@@ -1278,10 +2422,10 @@ class JarvisApp(ctk.CTk):
         self.grid_columnconfigure(1, weight=1) # Main View
         self.grid_rowconfigure(0, weight=1)
         
-        # Tracks active view & collapsible sidebar state
+        # Tracks active view & collapsible sidebar state (collapsed by default on startup)
         self.active_frame = None
         self.active_button = None
-        self.sidebar_collapsed = False
+        self.sidebar_collapsed = True
         self.sidebar_expanded_width = 220
         self.sidebar_collapsed_width = 68
         self._sidebar_anim_id = None
@@ -1291,9 +2435,98 @@ class JarvisApp(ctk.CTk):
         self.setup_sidebar()
         self.setup_views()
         
-        # Show default tab (Chat)
+        # Show default tab (Chat) & bind responsive layout handler
         self.show_view("chat", self.btn_tab_chat)
+        self.bind("<Configure>", self._on_window_resize)
         self._print_startup_terminal_banner()
+
+    def _on_window_resize(self, event=None):
+        """Adapts paddings, button widths, sidebar, and bubble wrap lengths when resized small."""
+        if event is not None and event.widget is not self:
+            return
+        try:
+            win_w = self.winfo_width()
+            if win_w <= 1:
+                return
+            is_compact = win_w < 680
+
+            # Dynamically update wraplength for chat bubbles & live transcript
+            side_w = self.sidebar_collapsed_width if (self.sidebar_collapsed or is_compact) else self.sidebar_expanded_width
+            avail_w = max(240, win_w - side_w - (24 if is_compact else 48))
+            new_wrap = max(180, min(550, avail_w - 85))
+            if abs(new_wrap - self._chat_bubble_wrap) >= 25:
+                self._chat_bubble_wrap = new_wrap
+                alive_lbls = []
+                for lbl in self._bubble_text_labels:
+                    try:
+                        if lbl.winfo_exists():
+                            if hasattr(lbl, "set_wrap_px"):
+                                lbl.set_wrap_px(new_wrap)
+                            else:
+                                lbl.configure(wraplength=new_wrap)
+                            alive_lbls.append(lbl)
+                    except Exception:
+                        pass
+                self._bubble_text_labels = alive_lbls
+                if hasattr(self, "lbl_live_transcript"):
+                    self.lbl_live_transcript.configure(wraplength=max(180, avail_w - 30))
+
+            if is_compact == self._compact_ui_mode:
+                return
+            self._compact_ui_mode = is_compact
+
+            if is_compact:
+                # Auto-collapse sidebar so compact window has maximum content space
+                if not self.sidebar_collapsed:
+                    self.sidebar_collapsed = True
+                    self._apply_sidebar_content_mode(True)
+                    self.sidebar_frame.configure(width=self.sidebar_collapsed_width)
+
+                if self.active_frame:
+                    self.active_frame.grid_configure(padx=8, pady=8)
+                if hasattr(self, "suggest_frame"):
+                    self.suggest_frame.grid_remove()
+                if hasattr(self, "btn_clear_chat"):
+                    self.btn_clear_chat.configure(text="🗑", width=36)
+                if hasattr(self, "btn_attach"):
+                    self.btn_attach.configure(text="📷", width=38)
+                if hasattr(self, "btn_live_talk"):
+                    self.btn_live_talk.configure(
+                        text="🔴" if self.live_talking_active else "🎙️",
+                        width=42
+                    )
+                if hasattr(self, "btn_send") and "DETENER" not in self.btn_send.cget("text"):
+                    self.btn_send.configure(text="➤", width=48)
+                if hasattr(self, "lbl_live_badge"):
+                    self.lbl_live_badge.configure(text="🔴")
+                if hasattr(self, "btn_live_send_now"):
+                    self.btn_live_send_now.configure(text="📨", width=34)
+                if hasattr(self, "btn_live_stop"):
+                    self.btn_live_stop.configure(text="✕", width=30)
+            else:
+                if self.active_frame:
+                    self.active_frame.grid_configure(padx=20, pady=20)
+                if hasattr(self, "suggest_frame"):
+                    self.suggest_frame.grid()
+                if hasattr(self, "btn_clear_chat"):
+                    self.btn_clear_chat.configure(text="🗑 Limpiar chat", width=110)
+                if hasattr(self, "btn_attach"):
+                    self.btn_attach.configure(text="📷 Adjuntar", width=90)
+                if hasattr(self, "btn_live_talk"):
+                    self.btn_live_talk.configure(
+                        text="🔴 En Vivo" if self.live_talking_active else "🎙️ Live Talking",
+                        width=115
+                    )
+                if hasattr(self, "btn_send") and "DETENER" not in self.btn_send.cget("text"):
+                    self.btn_send.configure(text="ENVIAR", width=100)
+                if hasattr(self, "lbl_live_badge"):
+                    self.lbl_live_badge.configure(text="🔴 LIVE TALKING")
+                if hasattr(self, "btn_live_send_now"):
+                    self.btn_live_send_now.configure(text="📨 Enviar ya", width=88)
+                if hasattr(self, "btn_live_stop"):
+                    self.btn_live_stop.configure(text="Detener ✕", width=75)
+        except Exception as ex:
+            logger.debug(f"Resize layout note: {ex}")
 
     def _print_startup_terminal_banner(self):
         """Displays a styled terminal banner on startup inspired by windows_ai_controller."""
@@ -1325,19 +2558,35 @@ class JarvisApp(ctk.CTk):
             "[bold white on red] Esc [/bold white on red] en cualquier momento para abortar el control autónomo\n"
         )
 
-    def init_ai_client(self):
-        """Initializes the active AI client (DeepSeek or Gemini) if API Key exists."""
-        provider = self.config.get("ai_provider", "DeepSeek")
+    def build_effective_system_prompt(self) -> str:
+        """Builds the complete system prompt combining personality, user profile, permanent memories, security, and tools."""
         sys_prompt = self.config.get("system_prompt", "")
-        
-        # Enrich system instruction with registered applications, scripts, and computer control capabilities
+        user_name = str(self.config.get("user_name", "") or "").strip()
+        user_title = str(self.config.get("user_title", "Señor") or "Señor").strip()
+        about_me = str(self.config.get("about_me", "") or "").strip()
+        personality = str(self.config.get("personality_style", "Clásico Stark (Sofisticado y leal)") or "")
+        resp_len = str(self.config.get("response_length", "Equilibrada") or "Equilibrada")
+
+        address_as = user_name if (user_title.lower() in ("mi nombre", "nombre") and user_name) else user_title
+        persona_block = (
+            "\n\nPERSONALIZACIÓN Y COMPORTAMIENTO CONFIGURADO POR EL USUARIO:\n"
+            f"- Dirígete al usuario como: '{address_as}'"
+            + (f" (Nombre real del usuario: {user_name})" if user_name else "")
+            + f"\n- Estilo de personalidad: {personality}\n"
+            f"- Longitud preferida de respuesta: {resp_len}\n"
+        )
+        if about_me:
+            persona_block += f"\nCOSAS SOBRE EL USUARIO (PERFIL PERMANENTE):\n{about_me}\n"
+
+        memories_txt = self.memory_store.format_for_prompt() if hasattr(self, "memory_store") else ""
+        if memories_txt:
+            persona_block += f"\nMEMORIA A LARGO PLAZO APRENDIDA SOBRE EL USUARIO:\n{memories_txt}\n"
+        else:
+            persona_block += "\nMEMORIA A LARGO PLAZO APRENDIDA SOBRE EL USUARIO:\n(Aún no hay recuerdos guardados; usa 'save_user_memory' cuando el usuario te cuente gustos o datos importantes.)\n"
+
         apps = self.config.get("apps", [])
         if apps:
-            apps_lines = []
-            for a in apps:
-                aname = a.get("name", "")
-                atype = a.get("type", "Programa externo")
-                apps_lines.append(f"- {aname} ({atype})")
+            apps_lines = [f"- {a.get('name', '')} ({a.get('type', 'Programa externo')})" for a in apps]
             apps_context = (
                 "\n\nAplicaciones y scripts autorizados actualmente en tu Central de Aplicaciones:\n"
                 + "\n".join(apps_lines)
@@ -1347,20 +2596,82 @@ class JarvisApp(ctk.CTk):
                 "NO es que no puedas abrirlo o que no lo encuentres: ES QUE NO ESTÁ PERMITIDO por protocolos de seguridad de Stark Industries. "
                 "En tales casos, DEBES responder de forma clara y directa indicando que no tienes permitido abrirlo por políticas de seguridad, ya que no se encuentra registrado en la Central de Aplicaciones."
             )
-            effective_sys_prompt = (sys_prompt or "") + apps_context
         else:
-            effective_sys_prompt = sys_prompt or ""
+            apps_context = ""
 
-        computer_use_instruction = (
-            "\n\nCONTROL AUTÓNOMO DEL SISTEMA OPERATIVO:\n"
-            "Tienes la capacidad de controlar activamente la computadora (mouse, teclado y pantalla mediante visión por IA) usando la herramienta 'control_computer'. "
-            "Solo puedes usar esta herramienta para interactuar con el escritorio o con aplicaciones previamente autorizadas en tu lista. Está terminantemente prohibido abrir programas no autorizados. "
-            "Cuando el usuario te pida hacer algo en un programa autorizado o abrirlo y usarlo (ej. 'en Chrome busca X', 'abre Chrome y entra a una página', 'en Blender haz X', 'controla la pantalla', etc.), DEBES invocar 'control_computer' e indicar siempre el nombre del programa en el parámetro 'target_app' (por ejemplo 'Chrome' o 'Blender'). "
-            "J.A.R.V.I.S. revisará automáticamente si el programa ya está abierto para activar su ventana existente sin volver a abrirlo. "
-            "Al invocarla, responde de forma inmediata confirmando que estás trabajando en ello ('Enseguida, jefe. Iniciando control de la computadora...')."
+        computer_and_memory_instruction = (
+            "\n\nCONTINUIDAD DE LA CONVERSACIÓN, MEMORIA PERMANENTE Y PROGRAMACIONES:\n"
+            "0. CONTINUIDAD ESTRICTA DEL HILO CONVERSACIONAL: Presta máxima atención a TODO el historial de mensajes de esta conversación (y al resumen previo si existe). "
+            "Recuerda de qué están hablando, los nombres, cifras, decisiones, archivos o tareas recientes, y resuelve referencias implícitas ('eso', 'lo anterior', 'haz lo mismo con X') sin pedirle al usuario que repita lo que ya dijo.\n"
+            "1. MEMORIA A LARGO PLAZO (`save_user_memory` / `delete_user_memory`): Cada vez que el usuario comparta una preferencia, gusto, proyecto importante o dato personal (ej. canción favorita, comida favorita, correo, carrera, horarios, nombres clave), guárdalo proactivamente con `save_user_memory` para recordarlo para siempre.\n"
+            "2. PROGRAMACIONES (`create_schedule` / `manage_schedules`):\n"
+            "   - Si pide un aviso o temporizador relativo (ej. 'avísame en 15 minutos que revise la entrega'), invoca `create_schedule` con `schedule_type='timer'`, `delay_minutes=15`, `title='Revisar la entrega'`.\n"
+            "   - Si pide una alarma o rutina automática recurrente (ej. 'quiero que todas las mañanas a las 8 am reproduzcas en YouTube mi canción favorita'):\n"
+            "     * Revisa primero tu sección de PERFIL y MEMORIA A LARGO PLAZO para ver si ya conoces su canción favorita.\n"
+            "     * Si YA la conoces, invoca directamente `create_schedule` con `schedule_type='routine'`, `time_hhmm='08:00'`, `repeat='daily'` y `ai_action_prompt='En Chrome entra a YouTube y reproduce <nombre de su canción favorita>'`.\n"
+            "     * Si NO conoces aún su canción favorita, hazle UNA SOLA pregunta breve ('¿Cuál es su canción favorita para guardarla en mi memoria y programar la rutina de las 8:00 AM?'); cuando te responda, guárdala con `save_user_memory` y crea la programación con `create_schedule` sin preguntar nada más.\n\n"
+            "CONTROL AUTÓNOMO DEL SISTEMA OPERATIVO Y DISEÑO CAD:\n"
+            "Tienes la capacidad de controlar activamente la computadora (UI Automation + Visión, mouse y teclado) usando la herramienta 'control_computer'. "
+            "Solo puedes usar esta herramienta con aplicaciones autorizadas en tu lista.\n"
+            "- DISEÑO DE PIEZAS CAD ('Image to model (CAD)'): Cuando el usuario te pida diseñar o crear un modelo CAD / pieza mecánica o funcional (por ejemplo, un soporte de celular, soporte, carcasa, caja, adaptador, con o sin un boceto a crayón, imagen o blueprint), NO devuelvas el archivo por chat: invoca 'control_computer' con `target_app='Image to model (CAD)'` y describe claramente en `task_description` que debe escribir el Nombre del Modelo, llenar el campo 'Especificaciones / Medidas en mm', cargar el boceto si aplica (si el usuario adjuntó imagen en este mensaje ya aparecerá precargada o puede pulsar '📎 Del Chat'), hacer clic en 'Crear Modelo CAD' y esperar a que termine el plano técnico.\n"
+            "- MODELOS 3D ORGÁNICOS / ARTÍSTICOS ('Image to model (Trippo 3d)'): Usa `generate_3d_model` o 'Image to model (Trippo 3d)' cuando pida esculturas, personajes o mallas orgánicas Tripo3D.\n"
+            "- Cuando el usuario te pida hacer algo AHORA MISMO en cualquier otro programa autorizado (ej. 'en Chrome busca X', 'en Blender haz X'), invoca 'control_computer' indicando 'target_app'. "
+            "Al invocar herramientas, responde con una confirmación breve y natural.\n\n"
+            "PROTOCOLO DE CLARIFICACIÓN INTELIGENTE (UNA SOLA PREGUNTA):\n"
+            "1. Si falta un dato personal indispensable (ej. 'ordena una pizza' sin decir de qué tipo, y tampoco está en tu memoria), NO invoques herramientas aún: haz UNA SOLA pregunta breve.\n"
+            "2. En cuanto el usuario responda tu pregunta, PROHIBIDO volver a preguntar: ejecuta de inmediato.\n"
+            "3. Si la petición ya es específica (ej. 'escribe algo sobre energías renovables'), NO preguntes nada y hazlo directamente."
         )
-        effective_sys_prompt += computer_use_instruction
-        
+        return (sys_prompt or "") + persona_block + apps_context + computer_and_memory_instruction
+
+    def _restore_history_into_ai_client(self):
+        """Loads persisted conversation turns and rolling summary into the active AI client."""
+        if not self.jarvis_ai or not hasattr(self, "chat_history_store"):
+            return
+        if hasattr(self.jarvis_ai, "load_conversation_turns"):
+            try:
+                snap = self.chat_history_store.get_context_snapshot()
+                if snap.get("turns") or snap.get("rolling_summary"):
+                    self.jarvis_ai.load_conversation_turns(
+                        snap.get("turns", []),
+                        rolling_summary=snap.get("rolling_summary", "")
+                    )
+            except Exception as ex:
+                logger.error(f"Failed restoring chat history into AI client: {ex}")
+
+    def _record_async_jarvis_message(self, text: str):
+        """Records asynchronous J.A.R.V.I.S. outputs (PC task completions, alerts) into AI memory and disk."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if hasattr(self, "chat_history_store") and self.chat_history_store:
+            self.chat_history_store.append_turn("assistant", clean)
+        if self.jarvis_ai and hasattr(self.jarvis_ai, "append_assistant_context"):
+            self.jarvis_ai.append_assistant_context(clean)
+
+    def init_ai_client(self):
+        """Initializes or updates the active AI client while preserving ongoing conversation history."""
+        provider = self.config.get("ai_provider", "DeepSeek")
+        effective_sys_prompt = self.build_effective_system_prompt()
+
+        active_key = (
+            self.config.get("deepseek_api_key")
+            if provider == "DeepSeek"
+            else self.config.get("gemini_api_key")
+        )
+        active_model = (
+            self.config.get("deepseek_model", "deepseek-v4-pro")
+            if provider == "DeepSeek"
+            else self.config.get("gemini_model", "gemini-3.5-flash")
+        )
+        new_sig = (provider, active_model, active_key or "")
+
+        # If same provider/model/key is already active, update system prompt in-place without wiping memory!
+        if self.jarvis_ai is not None and getattr(self, "_active_ai_signature", None) == new_sig:
+            if hasattr(self.jarvis_ai, "update_system_instruction"):
+                self.jarvis_ai.update_system_instruction(effective_sys_prompt)
+            return
+
         def open_app_callback(app_name):
             return self.open_app_by_name(app_name)
 
@@ -1372,6 +2683,25 @@ class JarvisApp(ctk.CTk):
 
         def control_computer_callback(task_description, target_app=""):
             return self.trigger_computer_control(task_description, target_app)
+
+        def save_memory_callback(key, value, category="preferencia"):
+            return self.handle_save_memory_tool(key, value, category)
+
+        def delete_memory_callback(key):
+            return self.handle_delete_memory_tool(key)
+
+        def create_schedule_callback(title, schedule_type="reminder", delay_minutes=0.0, time_hhmm="", repeat="once", ai_action_prompt=""):
+            return self.handle_create_schedule_tool(
+                title=title,
+                schedule_type=schedule_type,
+                delay_minutes=delay_minutes,
+                time_hhmm=time_hhmm,
+                repeat=repeat,
+                ai_action_prompt=ai_action_prompt
+            )
+
+        def manage_schedules_callback(action="list", target=""):
+            return self.handle_manage_schedules_tool(action, target)
 
         if provider == "DeepSeek":
             api_key = self.config.get("deepseek_api_key")
@@ -1385,7 +2715,11 @@ class JarvisApp(ctk.CTk):
                         open_app_callback=open_app_callback,
                         generate_image_callback=generate_image_callback,
                         generate_3d_model_callback=generate_3d_model_callback,
-                        control_computer_callback=control_computer_callback
+                        control_computer_callback=control_computer_callback,
+                        save_memory_callback=save_memory_callback,
+                        delete_memory_callback=delete_memory_callback,
+                        create_schedule_callback=create_schedule_callback,
+                        manage_schedules_callback=manage_schedules_callback,
                     )
                     logger.info(f"DeepSeek AI Client ({model}) initialized successfully.")
                 except Exception as e:
@@ -1405,7 +2739,11 @@ class JarvisApp(ctk.CTk):
                         open_app_callback=open_app_callback,
                         generate_image_callback=generate_image_callback,
                         generate_3d_model_callback=generate_3d_model_callback,
-                        control_computer_callback=control_computer_callback
+                        control_computer_callback=control_computer_callback,
+                        save_memory_callback=save_memory_callback,
+                        delete_memory_callback=delete_memory_callback,
+                        create_schedule_callback=create_schedule_callback,
+                        manage_schedules_callback=manage_schedules_callback,
                     )
                     logger.info(f"Gemini AI Client ({model}) initialized successfully.")
                 except Exception as e:
@@ -1414,15 +2752,22 @@ class JarvisApp(ctk.CTk):
             else:
                 self.jarvis_ai = None
 
+        if self.jarvis_ai is not None:
+            self._active_ai_signature = new_sig
+            self._restore_history_into_ai_client()
+        else:
+            self._active_ai_signature = None
+
     def init_gemini_client(self):
         """Backward compatibility alias."""
         self.init_ai_client()
 
     def setup_sidebar(self):
         """Creates the collapsible sidebar frame with toggle button, branding, navigation, and status."""
+        initial_side_w = self.sidebar_collapsed_width if self.sidebar_collapsed else self.sidebar_expanded_width
         self.sidebar_frame = ctk.CTkFrame(
             self,
-            width=self.sidebar_expanded_width,
+            width=initial_side_w,
             corner_radius=0,
             fg_color="#0a0f1d",
             border_width=1,
@@ -1508,6 +2853,20 @@ class JarvisApp(ctk.CTk):
         )
         self.btn_tab_apps.pack(fill="x", pady=5)
 
+        # Schedules Button (Timers, Alarms, Reminders & Routines)
+        self.btn_tab_schedules = ctk.CTkButton(
+            self.nav_frame,
+            text="⏰   Programaciones",
+            anchor="w",
+            font=("Segoe UI", 14, "bold"),
+            height=42,
+            fg_color="transparent",
+            text_color="#a5b1c2",
+            hover_color="#1e272e",
+            command=lambda: self.show_view("schedules", self.btn_tab_schedules)
+        )
+        self.btn_tab_schedules.pack(fill="x", pady=5)
+
         # Config Button
         self.btn_tab_config = ctk.CTkButton(
             self.nav_frame,
@@ -1545,6 +2904,8 @@ class JarvisApp(ctk.CTk):
         self.gemini_status_lbl.pack(side="left")
 
         self.update_system_status()
+        if self.sidebar_collapsed:
+            self._apply_sidebar_content_mode(True)
 
     def _apply_sidebar_content_mode(self, collapsed):
         """Updates inner sidebar labels, alignments, and paddings for collapsed vs expanded mode."""
@@ -1557,6 +2918,7 @@ class JarvisApp(ctk.CTk):
             self.nav_frame.grid_configure(padx=8)
             self.btn_tab_chat.configure(text="💬", anchor="center", font=("Segoe UI", 16))
             self.btn_tab_apps.configure(text="🚀", anchor="center", font=("Segoe UI", 16))
+            self.btn_tab_schedules.configure(text="⏰", anchor="center", font=("Segoe UI", 16))
             self.btn_tab_config.configure(text="⚙️", anchor="center", font=("Segoe UI", 16))
 
             self.status_title.pack_forget()
@@ -1575,6 +2937,7 @@ class JarvisApp(ctk.CTk):
             self.nav_frame.grid_configure(padx=10)
             self.btn_tab_chat.configure(text="💬   Chat", anchor="w", font=("Segoe UI", 14, "bold"))
             self.btn_tab_apps.configure(text="🚀   Apps", anchor="w", font=("Segoe UI", 14, "bold"))
+            self.btn_tab_schedules.configure(text="⏰   Programaciones", anchor="w", font=("Segoe UI", 14, "bold"))
             self.btn_tab_config.configure(text="⚙️   Configuración", anchor="w", font=("Segoe UI", 14, "bold"))
 
             self.gemini_status_frame.pack_forget()
@@ -1639,7 +3002,10 @@ class JarvisApp(ctk.CTk):
         # Initialize different view frames
         self.view_chat = self.create_chat_view()
         self.view_apps = self.create_apps_view()
+        self.view_schedules = self.create_schedules_view()
         self.view_config = self.create_config_view()
+        self.apply_font_size(self.chat_font_size)
+        self._tick_schedules_ui()
 
     def show_view(self, view_name, button_trigger):
         """Handles switching between frames and button highlight styles."""
@@ -1660,11 +3026,15 @@ class JarvisApp(ctk.CTk):
         elif view_name == "apps":
             self.active_frame = self.view_apps
             self.refresh_apps_list()
+        elif view_name == "schedules":
+            self.active_frame = self.view_schedules
+            self.refresh_schedules_list()
         elif view_name == "config":
             self.active_frame = self.view_config
             self.load_config_values_into_fields()
             
-        self.active_frame.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
+        pad = 8 if getattr(self, "_compact_ui_mode", False) else 20
+        self.active_frame.grid(row=0, column=0, sticky="nsew", padx=pad, pady=pad)
         self.update_system_status()
 
     # ==========================================
@@ -1682,17 +3052,42 @@ class JarvisApp(ctk.CTk):
         # Header
         header = ctk.CTkFrame(frame, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        title = ctk.CTkLabel(header, text="CONSOLA DE COMUNICACIÓN", font=("Segoe UI", 18, "bold"), text_color="#00e5ff")
+        header.grid_columnconfigure(0, weight=1)
+
+        title_col = ctk.CTkFrame(header, fg_color="transparent")
+        title_col.grid(row=0, column=0, sticky="w")
+        title = ctk.CTkLabel(title_col, text="CONSOLA DE COMUNICACIÓN", font=("Segoe UI", 18, "bold"), text_color="#00e5ff")
         title.pack(anchor="w")
-        subtitle = ctk.CTkLabel(header, text="Enlace directo con el asistente de Inteligencia Artificial J.A.R.V.I.S.", font=("Segoe UI", 11), text_color="#57606f")
+        subtitle = ctk.CTkLabel(title_col, text="Enlace directo con el asistente de Inteligencia Artificial J.A.R.V.I.S.", font=("Segoe UI", 11), text_color="#57606f")
         subtitle.pack(anchor="w")
+
+        self.btn_clear_chat = ctk.CTkButton(
+            header,
+            text="🗑 Limpiar chat",
+            font=("Segoe UI", 11, "bold"),
+            width=110,
+            height=30,
+            fg_color="#101827",
+            hover_color="#e84118",
+            text_color="#a5b1c2",
+            border_width=1,
+            border_color="#1b2538",
+            command=self.clear_conversation_history
+        )
+        self.btn_clear_chat.grid(row=0, column=1, sticky="e", padx=(8, 0))
         
         # Chat History Scrollable Frame
         self.chat_scroll = ctk.CTkScrollableFrame(frame, fg_color="#080c16", border_width=1, border_color="#1b2538")
         self.chat_scroll.grid(row=1, column=0, sticky="nsew", pady=5)
         
-        # Add welcome message
-        self.add_chat_bubble("J.A.R.V.I.S.", "Conexión establecida, Señor. Todos los sistemas en línea. ¿En qué puedo asistirle el día de hoy?")
+        # Restore recent conversation bubbles from disk if available, otherwise show welcome greeting
+        saved_turns = self.chat_history_store.list_turns(limit=24) if hasattr(self, "chat_history_store") else []
+        if saved_turns:
+            for t in saved_turns:
+                sender_lbl = "Usuario" if t.get("role") == "user" else "J.A.R.V.I.S."
+                self.add_chat_bubble(sender_lbl, t.get("content", ""))
+        else:
+            self.add_chat_bubble("J.A.R.V.I.S.", "Conexión establecida, Señor. Todos los sistemas en línea. ¿En qué puedo asistirle el día de hoy?")
         
         # Quick suggestions frame
         self.suggest_frame = ctk.CTkFrame(frame, fg_color="transparent")
@@ -1884,18 +3279,20 @@ class JarvisApp(ctk.CTk):
         self.live_talking_active = True
         self.live_turn_busy = False
         self.live_is_capturing = False
+        self.live_manual_force_send = False
+        self.live_wake_active_until = 0.0
         self.live_force_send_event.clear()
         self.btn_live_talk.configure(
-            text="🔴 En Vivo",
+            text="🔴" if self._compact_ui_mode else "🔴 En Vivo",
             fg_color="#e84118",
             hover_color="#c23616",
             text_color="#ffffff",
             border_color="#ff4757"
         )
         self.live_hud_frame.grid(row=3, column=0, sticky="ew", pady=(2, 6))
-        self.lbl_live_status.configure(text="🎙️ Calibrando ruido ambiental... Hable con naturalidad.")
+        self.lbl_live_status.configure(text='🎙️ Calibrando ruido... Di "Jarvis" u "Oye Jarvis" para hablarle.')
         self.lbl_live_transcript.configure(text="")
-        self.show_toast("Live Talking activado con supresión de ruido.")
+        self.show_toast('Live Talking activo — Di "Jarvis" para hablarle.')
 
         threading.Thread(target=self._live_talking_loop, daemon=True).start()
 
@@ -1904,10 +3301,12 @@ class JarvisApp(ctk.CTk):
         self.live_talking_active = False
         self.live_turn_busy = False
         self.live_is_capturing = False
+        self.live_manual_force_send = False
+        self.live_wake_active_until = 0.0
         self.live_force_send_event.clear()
         self.stop_current_speech()
         self.btn_live_talk.configure(
-            text="🎙️ Live Talking",
+            text="🎙️" if self._compact_ui_mode else "🎙️ Live Talking",
             fg_color="#101827",
             hover_color="#1c2541",
             text_color="#00e5ff",
@@ -1920,11 +3319,85 @@ class JarvisApp(ctk.CTk):
         """Immediately finalizes and sends the current spoken phrase without waiting for silence."""
         if self.live_talking_active and self.live_is_capturing:
             self.lbl_live_status.configure(text="📨 Procesando y enviando voz ahora...")
+            self.live_manual_force_send = True
             self.live_force_send_event.set()
         elif self.chat_input.get().strip():
             self.send_user_message()
         else:
             self.show_toast("Aún no se ha detectado voz para enviar.")
+
+    def _extract_wake_word_command(self, text):
+        """
+        Checks whether spoken text contains the wake word ('Jarvis' / 'Oye Jarvis' + phonetic variants).
+        Returns (has_wake_word, cleaned_utterance_from_wake, command_after_wake).
+        """
+        if not text:
+            return False, "", ""
+        import re, unicodedata
+
+        raw = str(text).strip()
+        # Normalize accents while keeping original indices 1-to-1 for NFD base chars
+        def _strip_accents(s):
+            return "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn")
+
+        norm = _strip_accents(raw).lower()
+        # Match optional greeting right before wake word + wake word variants
+        wake_regex = re.compile(
+            r"(?:(?P<greet>\b(?:oye|hola|hey|ey|ei|ok|okey|a\s+ver|disculpa)\b[\s,.:;¡!]*))?"
+            r"(?P<wake>\b(?:j\.?a\.?r\.?v\.?i\.?s\.?|jarvis|jarbis|yarvis|yarbis|harvis|llarvis|charvis|jarvi)\b)"
+            r"[\s,.:;¡!¿?-]*",
+            re.IGNORECASE
+        )
+        m = wake_regex.search(norm)
+        if not m:
+            return False, "", ""
+
+        start_idx = m.start("greet") if m.group("greet") else m.start("wake")
+        end_wake_idx = m.end()
+
+        from_wake = raw[start_idx:].strip()
+        after_wake = raw[end_wake_idx:].strip(" ,.:;¡!¿?-")
+
+        if from_wake:
+            from_wake = from_wake[0].upper() + from_wake[1:] if len(from_wake) > 1 else from_wake.upper()
+        return True, from_wake, after_wake
+
+    def _is_wake_bypass_active(self):
+        """
+        Returns True when Jarvis is actively awaiting an immediate spoken follow-up,
+        or when the user disabled the Wake Word requirement in Settings.
+        """
+        if not self.config.get("wake_word_required", True):
+            return True
+        if time.time() < getattr(self, "live_wake_active_until", 0.0):
+            return True
+        if self.jarvis_ai and getattr(self.jarvis_ai, "awaiting_clarification", False):
+            return True
+        return False
+
+    def _activate_wake_attention_window(self):
+        """Responds briefly when user only says 'Jarvis' / 'Oye Jarvis' and opens a 15s command window."""
+        self.live_turn_busy = True
+        self._cancel_live_user_bubble()
+        self.chat_input.delete(0, "end")
+
+        def _ack_worker():
+            try:
+                ack_text = "¿Sí, señor? Le escucho."
+                if self.live_talking_active:
+                    self.after(0, lambda: self.lbl_live_status.configure(text="🔊 J.A.R.V.I.S.: ¿Sí, señor?"))
+                    self.speak_text_sync(ack_text)
+                    time.sleep(0.2)
+                self.live_wake_active_until = time.time() + 15.0
+                if self.live_talking_active:
+                    self.after(0, lambda: self.lbl_live_status.configure(
+                        text="🟢 J.A.R.V.I.S. atento (15s) — Diga su orden ahora..."
+                    ))
+                    self.after(0, lambda: self.lbl_live_transcript.configure(text=""))
+            finally:
+                self.live_turn_busy = False
+
+        threading.Thread(target=_ack_worker, daemon=True).start()
 
     def stop_current_speech(self):
         """Immediately interrupts and silences active TTS audio playback."""
@@ -1966,12 +3439,13 @@ class JarvisApp(ctk.CTk):
         lbl_text = ctk.CTkLabel(
             bubble,
             text="...",
-            font=("Segoe UI", 13),
+            font=("Segoe UI", self.chat_font_size),
             text_color="#ecf0f1",
             justify="left",
-            wraplength=550
+            wraplength=self._chat_bubble_wrap
         )
         lbl_text.pack(anchor="w", padx=12, pady=(0, 8))
+        self._bubble_text_labels.append(lbl_text)
 
         self.live_user_bubble = {
             "outer": bubble_outer,
@@ -2007,7 +3481,10 @@ class JarvisApp(ctk.CTk):
             self.live_user_bubble = None
 
     def _finalize_live_turn(self, final_text):
-        """Finalizes user bubble after conversational pause, queries the AI, and speaks the response."""
+        """
+        Finalizes user bubble after conversational pause, queries the AI while deferring actions,
+        shows text + speaks response almost simultaneously, and THEN executes queued actions.
+        """
         self.live_turn_busy = True
         self.live_is_capturing = False
         if self.live_user_bubble is not None:
@@ -2023,26 +3500,56 @@ class JarvisApp(ctk.CTk):
 
         def ai_turn_worker():
             provider = self.config.get("ai_provider", "DeepSeek")
+            pending_actions = []
             try:
+                self._deferred_action_queue = []
+                self._defer_actions_mode = True
                 try:
-                    response = self.jarvis_ai.send_message(final_text) if self.jarvis_ai else "Señor, no hay un modelo de IA configurado."
+                    if self.jarvis_ai:
+                        response = self.jarvis_ai.send_message(final_text)
+                        if hasattr(self, "chat_history_store") and self.chat_history_store:
+                            self.chat_history_store.append_turn("user", final_text)
+                            self.chat_history_store.append_turn("assistant", response)
+                    else:
+                        response = "Señor, no hay un modelo de IA configurado."
                 except Exception as e:
                     logger.error(f"Error calling {provider}: {e}")
                     response = f"Lo siento, señor. He experimentado una anomalía en mi núcleo de comunicación ({provider}). Error: {str(e)}"
+                finally:
+                    self._defer_actions_mode = False
+                    pending_actions = list(self._deferred_action_queue)
+                    self._deferred_action_queue.clear()
 
-                # Show Jarvis text bubble (remains permanent in chat)
-                self.after(0, lambda r=response: self.add_chat_bubble("J.A.R.V.I.S.", r))
-
-                # Speak Jarvis response aloud with male TTS
+                # Pre-prepare first TTS segment (~0.25s) so text bubble & voice start almost simultaneously!
                 if self.live_talking_active:
+                    prepared_tts = self._prepare_pipelined_tts(response)
+                    self.after(0, lambda r=response: self.add_chat_bubble("J.A.R.V.I.S.", r))
                     self.after(0, lambda: self.lbl_live_status.configure(text="🔊 J.A.R.V.I.S. hablando..."))
-                    self.speak_text_sync(response)
-                    # Short pause after speaking to prevent speaker-to-mic loopback
-                    time.sleep(0.35)
+                    self._play_pipelined_tts(prepared_tts)
+                else:
+                    self.after(0, lambda r=response: self.add_chat_bubble("J.A.R.V.I.S.", r))
+
+                # ONLY AFTER responding in text & voice, start executing any queued actions!
+                if pending_actions:
                     if self.live_talking_active:
                         self.after(0, lambda: self.lbl_live_status.configure(
-                            text="🎙️ Escuchando (Filtro de Ruido Activo)... Hable con naturalidad."
+                            text="⚡ J.A.R.V.I.S. ejecutando acciones solicitadas..."
                         ))
+                    for act_fn in pending_actions:
+                        try:
+                            act_fn()
+                        except Exception as ex_act:
+                            logger.error(f"Error executing deferred action: {ex_act}")
+
+                if self.live_talking_active:
+                    time.sleep(0.3)
+                    if self.live_talking_active and not (hasattr(self, "computer_agent") and self.computer_agent and self.computer_agent.is_running):
+                        idle_msg = (
+                            "🟢 Esperando su respuesta, señor..."
+                            if (self.jarvis_ai and getattr(self.jarvis_ai, "awaiting_clarification", False))
+                            else '🎙️ En escucha — Di "Jarvis" u "Oye Jarvis" para hablarme.'
+                        )
+                        self.after(0, lambda m=idle_msg: self.lbl_live_status.configure(text=m))
                         self.after(0, lambda: self.lbl_live_transcript.configure(text=""))
             finally:
                 self.live_turn_busy = False
@@ -2063,72 +3570,156 @@ class JarvisApp(ctk.CTk):
         # Remove redundant whitespace
         return ' '.join(clean.split())
 
-    def speak_text_sync(self, text):
-        """Speaks text aloud using male Spanish voice (Jorge) and supports instant interruption."""
-        clean_txt = self.clean_text_for_speech(text)
+    def _split_speech_chunks(self, clean_txt):
+        """Splits speech into natural sentence chunks so the first sentence synthesizes in ~250ms."""
+        import re
         if not clean_txt:
+            return []
+        raw_parts = [p.strip() for p in re.split(r'(?<=[.!?…:;])\s+', clean_txt) if p.strip()]
+        if not raw_parts:
+            return [clean_txt]
+        merged = []
+        buf = ""
+        for part in raw_parts:
+            if not buf:
+                buf = part
+            elif len(buf) < 22:
+                buf = f"{buf} {part}"
+            else:
+                merged.append(buf)
+                buf = part
+        if buf:
+            merged.append(buf)
+        return merged
+
+    def _synthesize_single_mp3(self, text_chunk, out_path):
+        """Synthesizes a single text chunk to MP3 with Edge-TTS male neural voice (Jorge) and configured rate."""
+        import asyncio, edge_tts
+        tts_rate = str(self.config.get("tts_speed", "+0%") or "+0%")
+        async def _gen():
+            comm = edge_tts.Communicate(text_chunk, "es-MX-JorgeNeural", rate=tts_rate)
+            await comm.save(out_path)
+        asyncio.run(_gen())
+
+    def _prepare_pipelined_tts(self, text, force_speak=False):
+        """
+        Synthesizes the first sentence immediately and launches background prefetch for remaining sentences,
+        eliminating the gap between text bubble appearance and voice playback.
+        """
+        import tempfile, queue
+        clean_txt = self.clean_text_for_speech(text)
+        if not clean_txt or (not self.live_talking_active and not force_speak):
+            return {"mode": "none", "clean_txt": clean_txt, "files_q": None, "count": 0}
+
+        chunks = self._split_speech_chunks(clean_txt)
+        files_q = queue.Queue()
+        ts_tag = f"{os.getpid()}_{int(time.time() * 1000)}"
+
+        first_mp3 = os.path.join(tempfile.gettempdir(), f"jarvis_tts_{ts_tag}_0.mp3")
+        try:
+            self._synthesize_single_mp3(chunks[0], first_mp3)
+            files_q.put(first_mp3)
+        except Exception as ex_edge:
+            logger.warning(f"Edge-TTS first chunk failed ({ex_edge}), falling back to pyttsx3.")
+            return {"mode": "pyttsx3", "clean_txt": clean_txt, "files_q": None, "count": 1}
+
+        if len(chunks) > 1:
+            def _prefetch_rest():
+                for idx, ch in enumerate(chunks[1:], 1):
+                    if not self.live_talking_active and not force_speak:
+                        files_q.put(None)
+                        return
+                    mp3_i = os.path.join(tempfile.gettempdir(), f"jarvis_tts_{ts_tag}_{idx}.mp3")
+                    try:
+                        self._synthesize_single_mp3(ch, mp3_i)
+                        files_q.put(mp3_i)
+                    except Exception as ex_i:
+                        logger.debug(f"Edge-TTS prefetch chunk {idx} error: {ex_i}")
+                        files_q.put(None)
+            threading.Thread(target=_prefetch_rest, daemon=True).start()
+
+        return {"mode": "mci_pipeline", "clean_txt": clean_txt, "files_q": files_q, "count": len(chunks)}
+
+    def _play_pipelined_tts(self, prepared, force_speak=False):
+        """Plays pre-synthesized & prefetched TTS MP3 chunks sequentially via MCI with instant interruption."""
+        if not prepared or prepared.get("mode") == "none":
             return
 
-        import os, tempfile, time, ctypes
-        tts_mp3 = os.path.join(tempfile.gettempdir(), f"jarvis_speech_{os.getpid()}.mp3")
-
-        # 1. Generate audio with Edge-TTS male neural voice (Jorge)
-        try:
-            import asyncio, edge_tts
-            async def _generate():
-                communicate = edge_tts.Communicate(clean_txt, "es-MX-JorgeNeural")
-                await communicate.save(tts_mp3)
-            asyncio.run(_generate())
-        except Exception as ex_edge:
-            logger.warning(f"Edge-TTS generation failed ({ex_edge}), using pyttsx3 fallback...")
+        if prepared.get("mode") == "pyttsx3":
+            if not self.live_talking_active and not force_speak:
+                return
+            self.is_speaking_tts = True
             try:
                 import pyttsx3
                 engine = pyttsx3.init()
                 engine.setProperty('rate', 165)
-                engine.say(clean_txt)
+                engine.say(prepared.get("clean_txt", ""))
                 engine.runAndWait()
-                return
-            except Exception as ex_pyttsx:
-                logger.error(f"TTS fallback failed: {ex_pyttsx}")
-                return
-
-        # Check if user stopped live talking while generating audio
-        if not self.live_talking_active:
-            try:
-                if os.path.exists(tts_mp3):
-                    os.remove(tts_mp3)
-            except Exception:
-                pass
+            except Exception as ex_p:
+                logger.error(f"TTS fallback failed: {ex_p}")
+            finally:
+                self.is_speaking_tts = False
             return
 
-        # 2. Play audio using Windows MCI (supports instant stop)
+        import ctypes
+        files_q = prepared["files_q"]
+        total = prepared["count"]
+        winmm = ctypes.windll.winmm
+        alias = "jarvis_tts"
+        buf = ctypes.create_unicode_buffer(128)
+        played_files = []
+
         self.is_speaking_tts = True
         try:
-            winmm = ctypes.windll.winmm
-            alias = "jarvis_tts"
-            abs_mp3 = os.path.abspath(tts_mp3)
-            winmm.mciSendStringW(f"close {alias}", None, 0, None)
-            winmm.mciSendStringW(f'open "{abs_mp3}" type mpegvideo alias {alias}', None, 0, None)
-            winmm.mciSendStringW(f"play {alias}", None, 0, None)
-
-            buf = ctypes.create_unicode_buffer(128)
-            while self.live_talking_active:
-                winmm.mciSendStringW(f"status {alias} mode", buf, 128, None)
-                if buf.value != "playing":
+            for _ in range(total):
+                if not self.live_talking_active and not force_speak:
                     break
-                time.sleep(0.04)
+                try:
+                    mp3_path = files_q.get(timeout=12.0)
+                except Exception:
+                    break
+                if not mp3_path:
+                    continue
+                played_files.append(mp3_path)
+                if (not self.live_talking_active and not force_speak) or not os.path.exists(mp3_path):
+                    break
 
-            winmm.mciSendStringW(f"stop {alias}", None, 0, None)
-            winmm.mciSendStringW(f"close {alias}", None, 0, None)
+                abs_mp3 = os.path.abspath(mp3_path)
+                winmm.mciSendStringW(f"close {alias}", None, 0, None)
+                winmm.mciSendStringW(f'open "{abs_mp3}" type mpegvideo alias {alias}', None, 0, None)
+                winmm.mciSendStringW(f"play {alias}", None, 0, None)
+
+                while self.live_talking_active or force_speak:
+                    winmm.mciSendStringW(f"status {alias} mode", buf, 128, None)
+                    if buf.value != "playing":
+                        break
+                    time.sleep(0.03)
+
+                winmm.mciSendStringW(f"stop {alias}", None, 0, None)
+                winmm.mciSendStringW(f"close {alias}", None, 0, None)
         except Exception as ex_play:
-            logger.error(f"Error playing TTS via MCI: {ex_play}")
+            logger.error(f"Error playing pipelined TTS via MCI: {ex_play}")
         finally:
             self.is_speaking_tts = False
-            try:
-                if os.path.exists(tts_mp3):
-                    os.remove(tts_mp3)
-            except Exception:
-                pass
+            # Clean up any generated temp MP3s (including queued ones)
+            while not files_q.empty():
+                try:
+                    rem = files_q.get_nowait()
+                    if rem:
+                        played_files.append(rem)
+                except Exception:
+                    break
+            for fp in played_files:
+                try:
+                    if fp and os.path.exists(fp):
+                        os.remove(fp)
+                except Exception:
+                    pass
+
+    def speak_text_sync(self, text):
+        """Speaks text aloud using pipelined male Spanish voice (Jorge) with instant interruption."""
+        prepared = self._prepare_pipelined_tts(text)
+        self._play_pipelined_tts(prepared)
 
     def _live_talking_loop(self):
         """
@@ -2192,10 +3783,11 @@ class JarvisApp(ctk.CTk):
             flatness = float(np.exp(np.mean(np.log(v_spec))) / (np.mean(v_spec) + 1e-9))
             crest = float(np.percentile(v_spec, 95) / (np.mean(v_spec) + 1e-9))
 
-            snr = v_rms / max(noise_floor, 12.0)
-            has_tonality = (flatness < 0.50) or (crest > 2.85)
-            is_voice = (v_rms > 18.0) and (v_ratio > 0.24) and (
-                (snr > 1.80 and has_tonality) or (snr > 3.80 and flatness < 0.62)
+            snr = v_rms / max(noise_floor, 4.5)
+            has_tonality = (flatness < 0.52) or (crest > 2.75)
+            min_voice_rms = max(7.5, noise_floor * 1.65)
+            is_voice = (v_rms > min_voice_rms) and (v_ratio > 0.22) and (
+                (snr > 1.75 and has_tonality) or (snr > 3.50 and flatness < 0.64)
             )
             return is_voice, v_rms
 
@@ -2218,7 +3810,7 @@ class JarvisApp(ctk.CTk):
             if vr > 0:
                 amb_v_rms_list.append(vr)
 
-        adaptive_noise_floor = max(14.0, float(np.median(amb_v_rms_list)) if amb_v_rms_list else 16.0)
+        adaptive_noise_floor = max(4.5, float(np.median(amb_v_rms_list)) if amb_v_rms_list else 8.0)
         logger.info(
             f"Live Talking started -> SR: {fs} Hz, Block: {block_samples}, "
             f"Initial Voice-Band Noise Floor: {adaptive_noise_floor:.2f}"
@@ -2307,33 +3899,48 @@ class JarvisApp(ctk.CTk):
             with sr.AudioFile(bio) as src:
                 return recognizer.record(src)
 
+        from speech_recognition.recognizers.google import recognize_legacy
+        https_stt_endpoint = "https://www.google.com/speech-api/v2/recognize"
+
         def recognize_stt(rec_audio, primary_only=False):
             """
-            Multi-locale Spanish Speech-to-Text with confidence ranking.
-            Prioritizes Latin American / Mexican Spanish (es-MX), with fallback to es-US and es-ES.
+            Multi-locale Spanish Speech-to-Text over HTTPS with confidence ranking and transient retry.
+            Uses explicit HTTPS endpoint because SpeechRecognition's default HTTP URL triggers WinError 10054 resets.
             """
             locales = ["es-MX"] if primary_only else ["es-MX", "es-US", "es-ES"]
             for lang in locales:
-                try:
-                    res = recognizer.recognize_google(rec_audio, language=lang, show_all=True)
-                    if isinstance(res, dict) and res.get("alternative"):
-                        alts = res["alternative"]
-                        best = max(alts, key=lambda a: float(a.get("confidence", 0.0)))
-                        txt = str(best.get("transcript", "")).strip()
-                        if not txt and alts:
-                            txt = str(alts[0].get("transcript", "")).strip()
-                        if txt:
+                for attempt in range(2):
+                    try:
+                        res = recognize_legacy(
+                            recognizer,
+                            rec_audio,
+                            language=lang,
+                            show_all=True,
+                            endpoint=https_stt_endpoint,
+                        )
+                        if isinstance(res, dict) and res.get("alternative"):
+                            alts = res["alternative"]
+                            best = max(alts, key=lambda a: float(a.get("confidence", 0.0)))
+                            txt = str(best.get("transcript", "")).strip()
+                            if not txt and alts:
+                                txt = str(alts[0].get("transcript", "")).strip()
+                            if txt:
+                                return txt[0].upper() + txt[1:] if len(txt) > 1 else txt.upper()
+                        elif isinstance(res, str) and res.strip():
+                            txt = res.strip()
                             return txt[0].upper() + txt[1:] if len(txt) > 1 else txt.upper()
-                    elif isinstance(res, str) and res.strip():
-                        txt = res.strip()
-                        return txt[0].upper() + txt[1:] if len(txt) > 1 else txt.upper()
-                except sr.UnknownValueError:
-                    pass
-                except sr.RequestError as req_err:
-                    logger.warning(f"Google STT network warning ({lang}): {req_err}")
-                    break
-                except Exception as ex:
-                    logger.debug(f"STT attempt error ({lang}): {ex}")
+                        break
+                    except sr.UnknownValueError:
+                        break
+                    except (ConnectionResetError, TimeoutError, OSError, sr.RequestError) as net_err:
+                        if attempt == 0:
+                            time.sleep(0.12)
+                            continue
+                        logger.warning(f"Google HTTPS STT warning ({lang}): {net_err}")
+                        break
+                    except Exception as ex:
+                        logger.debug(f"STT attempt error ({lang}): {ex}")
+                        break
             return ""
 
         pre_roll = deque(maxlen=7)         # ~350ms pre-speech ring buffer so first syllable is never cut
@@ -2353,7 +3960,7 @@ class JarvisApp(ctk.CTk):
         try:
             with sd.InputStream(samplerate=fs, blocksize=block_samples, channels=1, dtype='int16', callback=audio_cb):
                 self.after(0, lambda: self.lbl_live_status.configure(
-                    text="🎙️ Escuchando (Filtro de Ruido Activo)... Hable con naturalidad."
+                    text='🎙️ En escucha — Di "Jarvis" u "Oye Jarvis" para hablarme.'
                 ))
 
                 while self.live_talking_active:
@@ -2401,8 +4008,13 @@ class JarvisApp(ctk.CTk):
                                 speech_frames = list(pre_roll) + [block]
                                 speech_sample_count = sum(len(b) for b in speech_frames)
                                 pre_roll.clear()
-                                self.after(0, self._ensure_live_user_bubble)
-                                self.after(0, lambda: self.lbl_live_status.configure(text="🎙️ Detectando voz..."))
+                                if self._is_wake_bypass_active():
+                                    self.after(0, self._ensure_live_user_bubble)
+                                    self.after(0, lambda: self.lbl_live_status.configure(text="🟢 Escuchando su orden..."))
+                                else:
+                                    self.after(0, lambda: self.lbl_live_status.configure(
+                                        text='🎙️ Voz detectada — verificando palabra clave "Jarvis"...'
+                                    ))
                             else:
                                 pre_roll.append(block)
                         else:
@@ -2428,7 +4040,16 @@ class JarvisApp(ctk.CTk):
                                     txt = recognize_stt(rec, primary_only=True)
                                     if txt and self.live_talking_active and not self.live_turn_busy:
                                         current_live_text = txt
-                                        self.after(0, lambda t=txt: self._update_live_user_bubble(t))
+                                        has_wake, clean_w, _ = self._extract_wake_word_command(txt)
+                                        if has_wake:
+                                            self.after(0, lambda t=clean_w: self._update_live_user_bubble(t))
+                                        elif self._is_wake_bypass_active():
+                                            self.after(0, lambda t=txt: self._update_live_user_bubble(t))
+                                        else:
+                                            short_ig = (txt[:42] + "...") if len(txt) > 42 else txt
+                                            self.after(0, lambda s=short_ig: self.lbl_live_status.configure(
+                                                text=f'🔇 Sin "Jarvis" (ignorado): "{s}"'
+                                            ))
                                 except Exception:
                                     pass
                                 finally:
@@ -2444,7 +4065,7 @@ class JarvisApp(ctk.CTk):
                             if len(rms_window) >= 30:
                                 min_stat = float(np.percentile(rms_window, 20))
                                 adaptive_noise_floor = max(adaptive_noise_floor, min_stat * 0.95)
-                            adaptive_noise_floor = min(max(adaptive_noise_floor, 10.0), 600.0)
+                            adaptive_noise_floor = min(max(adaptive_noise_floor, 4.5), 600.0)
 
                         if is_speaking:
                             speech_frames.append(block)
@@ -2452,15 +4073,19 @@ class JarvisApp(ctk.CTk):
                             silence_duration = now - last_speech_time
                             utterance_age = now - (speech_start_time or now)
 
-                            # Responsive decimal countdown on the HUD
+                            # Responsive decimal countdown on the HUD (only highlight send if wake word or bypass active)
                             secs_left = max(0.0, silence_timeout - silence_duration)
                             if secs_left > 0 and not force_send_now:
-                                self.after(0, lambda s=secs_left: self.lbl_live_status.configure(
-                                    text=f"⏳ Pausa detectada... enviando en {s:.1f}s (o pulse 'Enviar ya')"
-                                ))
+                                has_w_interim, _, _ = self._extract_wake_word_command(current_live_text)
+                                if has_w_interim or self._is_wake_bypass_active():
+                                    self.after(0, lambda s=secs_left: self.lbl_live_status.configure(
+                                        text=f"⏳ Pausa detectada... enviando a J.A.R.V.I.S. en {s:.1f}s"
+                                    ))
 
-                            # Auto-send after 1.8s pause, manual 'Enviar ya', or max utterance cap
+                            # Auto-evaluate after 1.8s pause, manual 'Enviar ya', or max utterance cap
                             if force_send_now or silence_duration >= silence_timeout or utterance_age >= max_utterance_seconds:
+                                manual_override = bool(self.live_manual_force_send)
+                                self.live_manual_force_send = False
                                 self.live_force_send_event.clear()
                                 is_speaking = False
                                 self.live_is_capturing = False
@@ -2476,10 +4101,6 @@ class JarvisApp(ctk.CTk):
                                     if len(final_turn_frames) > trim_blocks + 6:
                                         final_turn_frames = final_turn_frames[:-trim_blocks]
 
-                                self.after(0, lambda: self.lbl_live_status.configure(
-                                    text="🧠 Transcribiendo voz con filtro espectral..."
-                                ))
-
                                 final_text = current_live_text
                                 try:
                                     rec_final = frames_to_audio_record(final_turn_frames)
@@ -2491,11 +4112,30 @@ class JarvisApp(ctk.CTk):
 
                                 current_live_text = ""
                                 if final_text:
-                                    self.after(0, lambda t=final_text: self._finalize_live_turn(t))
+                                    has_wake, cleaned_cmd, after_wake = self._extract_wake_word_command(final_text)
+                                    if has_wake:
+                                        if after_wake:
+                                            # Wake word + command in same phrase -> respond!
+                                            self.live_wake_active_until = 0.0
+                                            self.after(0, lambda t=cleaned_cmd: self._finalize_live_turn(t))
+                                        else:
+                                            # User said ONLY "Jarvis" / "Oye Jarvis" -> acknowledge & open 15s window!
+                                            self.after(0, self._activate_wake_attention_window)
+                                    elif self._is_wake_bypass_active() or manual_override:
+                                        # Active follow-up window, answering Jarvis's question, or manual 'Enviar ya'
+                                        self.live_wake_active_until = 0.0
+                                        self.after(0, lambda t=final_text: self._finalize_live_turn(t))
+                                    else:
+                                        # Spoken phrase did NOT mention Jarvis -> silently ignore!
+                                        self.after(0, self._cancel_live_user_bubble)
+                                        self.after(0, lambda: self.lbl_live_status.configure(
+                                            text='🎙️ En escucha — Di "Jarvis" u "Oye Jarvis" para hablarme.'
+                                        ))
+                                        self.after(0, lambda: self.lbl_live_transcript.configure(text=""))
                                 else:
                                     self.after(0, self._cancel_live_user_bubble)
                                     self.after(0, lambda: self.lbl_live_status.configure(
-                                        text="🎙️ Escuchando (Filtro de Ruido Activo)... Hable con naturalidad."
+                                        text='🎙️ En escucha — Di "Jarvis" u "Oye Jarvis" para hablarme.'
                                     ))
                         else:
                             self.live_force_send_event.clear()
@@ -2590,26 +4230,44 @@ class JarvisApp(ctk.CTk):
             except Exception as ex:
                 logger.error(f"Error rendering image in bubble: {ex}")
 
-        # Text label (supports line wrapping)
+        # Rich Markdown text widget (renders **bold**, *italic*, `code`, headings, lists, links cleanly)
         if text:
-            lbl_text = ctk.CTkLabel(
-                bubble, 
-                text=text, 
-                font=("Segoe UI", 13), 
-                text_color="#ffffff" if sender == "J.A.R.V.I.S." else "#ecf0f1",
-                justify="left", 
-                wraplength=550
+            fg_txt = "#e8f1f8" if sender == "J.A.R.V.I.S." else "#ecf0f1"
+            lbl_text = MarkdownBubbleText(
+                bubble,
+                markdown_text=text,
+                pt_size=self.chat_font_size,
+                wrap_px=self._chat_bubble_wrap,
+                bg_color=bg_col,
+                fg_color=fg_txt,
+                accent_color=text_col,
+                scroll_canvas=getattr(self.chat_scroll, "_parent_canvas", None),
+                on_double_click=lambda e, t=text: self.copy_to_clipboard(t),
             )
-            lbl_text.pack(anchor="w", padx=12, pady=(0, 8))
-            
-            # Double click to copy feature
+            lbl_text.pack(anchor="w", padx=12, pady=(2, 8))
+            self._bubble_text_labels.append(lbl_text)
+
+            # Double click on bubble frame also copies text
             bubble.bind("<Double-1>", lambda e, t=text: self.copy_to_clipboard(t))
-            lbl_text.bind("<Double-1>", lambda e, t=text: self.copy_to_clipboard(t))
         else:
             bubble.pack_configure(pady=(0, 4))
         
         # Scroll to bottom
         self.after(50, lambda: self.chat_scroll._parent_canvas.yview_moveto(1.0))
+
+    def clear_conversation_history(self):
+        """Clears active conversation bubbles and chat_history.json while preserving permanent user memory."""
+        if hasattr(self, "chat_history_store") and self.chat_history_store:
+            self.chat_history_store.clear()
+        if self.jarvis_ai and hasattr(self.jarvis_ai, "reset_chat"):
+            self.jarvis_ai.reset_chat()
+        if hasattr(self, "chat_scroll"):
+            for w in self.chat_scroll.winfo_children():
+                w.destroy()
+        self._bubble_text_labels = []
+        self.live_user_bubble = None
+        self.add_chat_bubble("J.A.R.V.I.S.", "Historial de conversación limpiado, **Señor**. Tu memoria permanente sigue intacta. ¿En qué puedo asistirle?")
+        self.show_toast("Conversación reiniciada")
 
     def copy_to_clipboard(self, text):
         self.clipboard_clear()
@@ -2748,6 +4406,8 @@ class JarvisApp(ctk.CTk):
 
     def notify_task_completion(self, title, message, level="success"):
         """Sends both a native Windows desktop notification and an on-screen Stark HUD banner."""
+        if not self.config.get("desktop_notifications", True):
+            return
         threading.Thread(
             target=self._send_windows_native_toast,
             args=(title, message),
@@ -2828,12 +4488,36 @@ class JarvisApp(ctk.CTk):
 
     def process_ai_response(self, message, image_path=None):
         provider = self.config.get("ai_provider", "DeepSeek")
+        pending_actions = []
         try:
-            response = self.jarvis_ai.send_message(message, image_path=image_path)
-            # Update UI on main thread
-            self.after(0, lambda: self.add_chat_bubble("J.A.R.V.I.S.", response))
             if self.live_talking_active:
-                threading.Thread(target=lambda: self.speak_text_sync(response), daemon=True).start()
+                self._deferred_action_queue = []
+                self._defer_actions_mode = True
+            try:
+                self._turn_image_path = image_path
+                response = self.jarvis_ai.send_message(message, image_path=image_path)
+                if hasattr(self, "chat_history_store") and self.chat_history_store:
+                    self.chat_history_store.append_turn("user", message, image_path=image_path)
+                    self.chat_history_store.append_turn("assistant", response)
+            finally:
+                self._turn_image_path = None
+                if self._defer_actions_mode:
+                    self._defer_actions_mode = False
+                    pending_actions = list(self._deferred_action_queue)
+                    self._deferred_action_queue.clear()
+
+            if self.live_talking_active:
+                prepared_tts = self._prepare_pipelined_tts(response)
+                self.after(0, lambda r=response: self.add_chat_bubble("J.A.R.V.I.S.", r))
+                self._play_pipelined_tts(prepared_tts)
+            else:
+                self.after(0, lambda: self.add_chat_bubble("J.A.R.V.I.S.", response))
+
+            for act_fn in pending_actions:
+                try:
+                    act_fn()
+                except Exception as ex_act:
+                    logger.error(f"Error running deferred action: {ex_act}")
         except Exception as e:
             logger.error(f"Error calling {provider}: {e}")
             self.after(0, lambda: self.add_chat_bubble(
@@ -2890,100 +4574,129 @@ class JarvisApp(ctk.CTk):
                     "Para poder utilizarlo, debe registrarlo primero en la pestaña de Apps."
                 )
                 self.console_log(f"🛑 [SEGURIDAD]: {denial_msg}")
-                self.after(0, lambda: self.add_chat_bubble("J.A.R.V.I.S.", denial_msg))
-                if self.live_talking_active:
-                    threading.Thread(target=lambda: self.speak_text_sync(denial_msg), daemon=True).start()
+                if not self._defer_actions_mode:
+                    self.after(0, lambda: self.add_chat_bubble("J.A.R.V.I.S.", denial_msg))
+                    if self.live_talking_active:
+                        threading.Thread(target=lambda: self.speak_text_sync(denial_msg), daemon=True).start()
                 return denial_msg
 
-        self.console_log(f"Iniciando control autónomo de computadora: '{task_description}'")
+        def _launch_control_sequence():
+            self.console_log(f"Iniciando control autónomo de computadora: '{task_description}'")
 
-        # 1. UI Status updates to working with Kill Switch
-        def set_working_ui():
-            self.btn_send.configure(
-                text="🛑 DETENER (ESC)",
-                fg_color="#ff4757",
-                hover_color="#ff6b81",
-                text_color="#ffffff",
-                state="normal",
-                command=self.abort_computer_control
-            )
-            self.chat_input.configure(
-                placeholder_text="🤖 J.A.R.V.I.S. está controlando la pantalla... Presione 'Esc' o el botón rojo para cancelar."
-            )
-        self.after(0, set_working_ui)
-
-        # 2. If target app is specified and authorized, check if already open & bring window to front (or launch once)
-        if target_app:
-            self.console_log(f"Verificando si '{target_app}' ya se encuentra abierto...")
-            try:
-                open_res = self.open_app_by_name(target_app, notify=False, reuse_existing=True)
-                if "ya estaba abierto" in open_res:
-                    time.sleep(0.45)
-                else:
-                    # Wait briefly for newly launched app window to appear, then bring it to front
-                    allowed_chk, app_meta = self.is_app_allowed(target_app)
-                    for _ in range(8):
-                        time.sleep(0.35)
-                        if allowed_chk and app_meta:
-                            focused, _ = self.focus_existing_app_window(app_meta, target_app)
-                            if focused:
-                                break
-            except Exception as e:
-                self.console_log(f"Nota al abrir/enfocar app objetivo: {e}")
-
-        # 3. Finish callback
-        def on_finish(final_summary, was_cancelled):
-            def restore_ui():
+            # 1. UI Status updates to working with Kill Switch
+            def set_working_ui():
                 self.btn_send.configure(
-                    text="ENVIAR",
-                    fg_color="#00a8ff",
-                    hover_color="#00c0ff",
+                    text="🛑 DETENER (ESC)",
+                    fg_color="#ff4757",
+                    hover_color="#ff6b81",
                     text_color="#ffffff",
                     state="normal",
-                    command=self.send_user_message
+                    command=self.abort_computer_control
                 )
                 self.chat_input.configure(
-                    placeholder_text="Ingrese comando o active Live Talking para hablar en vivo..."
+                    placeholder_text="🤖 J.A.R.V.I.S. está controlando la pantalla... Presione 'Esc' o el botón rojo para cancelar."
                 )
-                if was_cancelled:
-                    abort_msg = "Operación cancelada por parada de emergencia (tecla Esc), señor."
-                    self.add_chat_bubble("J.A.R.V.I.S.", abort_msg)
-                    self.notify_task_completion(
-                        "🛑 J.A.R.V.I.S. — Tarea Detenida",
-                        "La operación autónoma fue cancelada por parada de emergencia (Esc).",
-                        level="warning"
-                    )
-                    if self.live_talking_active:
-                        threading.Thread(target=lambda: self.speak_text_sync(abort_msg), daemon=True).start()
-                else:
-                    completion_msg = f"He terminado la tarea, señor. {final_summary}"
-                    self.add_chat_bubble("J.A.R.V.I.S.", completion_msg)
-                    self.notify_task_completion(
-                        "✅ J.A.R.V.I.S. — Tarea Finalizada",
-                        final_summary or "La operación solicitada ha concluido con éxito.",
-                        level="success"
-                    )
-                    if self.live_talking_active:
-                        threading.Thread(target=lambda: self.speak_text_sync(completion_msg), daemon=True).start()
+            self.after(0, set_working_ui)
 
-            self.after(0, restore_ui)
+            # 2. If target app is specified and authorized, check if already open & bring window to front (or launch once)
+            if target_app:
+                self.console_log(f"Verificando si '{target_app}' ya se encuentra abierto...")
+                try:
+                    open_res = self.open_app_by_name(target_app, notify=False, reuse_existing=True, allow_defer=False)
+                    if "ya estaba abierto" in open_res or "aplicación nativa" in open_res:
+                        time.sleep(0.55)
+                    else:
+                        # Wait briefly for newly launched app window to appear, then bring it to front
+                        allowed_chk, app_meta = self.is_app_allowed(target_app)
+                        for _ in range(8):
+                            time.sleep(0.35)
+                            if allowed_chk and app_meta:
+                                focused, _ = self.focus_existing_app_window(app_meta, target_app)
+                                if focused:
+                                    break
+                except Exception as e:
+                    self.console_log(f"Nota al abrir/enfocar app objetivo: {e}")
 
-        # 4. Launch agent in background thread
-        def run_agent():
-            if not hasattr(self, 'computer_agent') or not self.computer_agent:
-                self.computer_agent = ComputerAgent(
-                    config=self.config,
-                    console_log_callback=self.console_log,
-                    confirmation_callback=self.ask_risk_confirmation
+            # 3. Finish callback
+            def on_finish(final_summary, was_cancelled):
+                def restore_ui():
+                    self.btn_send.configure(
+                        text="ENVIAR",
+                        fg_color="#00a8ff",
+                        hover_color="#00c0ff",
+                        text_color="#ffffff",
+                        state="normal",
+                        command=self.send_user_message
+                    )
+                    self.chat_input.configure(
+                        placeholder_text="Ingrese comando o active Live Talking para hablar en vivo..."
+                    )
+                    if was_cancelled:
+                        abort_msg = "Operación cancelada por parada de emergencia (tecla Esc), señor."
+                        self._record_async_jarvis_message(abort_msg)
+                        self.add_chat_bubble("J.A.R.V.I.S.", abort_msg)
+                        self.notify_task_completion(
+                            "🛑 J.A.R.V.I.S. — Tarea Detenida",
+                            "La operación autónoma fue cancelada por parada de emergencia (Esc).",
+                            level="warning"
+                        )
+                        if self.live_talking_active:
+                            self.lbl_live_status.configure(text="🔊 J.A.R.V.I.S. hablando...")
+                            def _spk_abort():
+                                self.speak_text_sync(abort_msg)
+                                if self.live_talking_active:
+                                    self.after(0, lambda: self.lbl_live_status.configure(
+                                        text="🎙️ Escuchando (Filtro de Ruido Activo)... Hable con naturalidad."
+                                    ))
+                            threading.Thread(target=_spk_abort, daemon=True).start()
+                    else:
+                        completion_msg = f"He terminado la tarea, señor. {final_summary}"
+                        self._record_async_jarvis_message(completion_msg)
+                        self.add_chat_bubble("J.A.R.V.I.S.", completion_msg)
+                        self.notify_task_completion(
+                            "✅ J.A.R.V.I.S. — Tarea Finalizada",
+                            final_summary or "La operación solicitada ha concluido con éxito.",
+                            level="success"
+                        )
+                        if self.live_talking_active:
+                            self.lbl_live_status.configure(text="🔊 J.A.R.V.I.S. hablando...")
+                            def _spk_done():
+                                self.speak_text_sync(completion_msg)
+                                if self.live_talking_active:
+                                    self.after(0, lambda: self.lbl_live_status.configure(
+                                        text="🎙️ Escuchando (Filtro de Ruido Activo)... Hable con naturalidad."
+                                    ))
+                            threading.Thread(target=_spk_done, daemon=True).start()
+
+                self.after(0, restore_ui)
+
+            # 4. Launch agent in background thread
+            def run_agent():
+                if not hasattr(self, 'computer_agent') or not self.computer_agent:
+                    self.computer_agent = ComputerAgent(
+                        config=self.config,
+                        console_log_callback=self.console_log,
+                        confirmation_callback=self.ask_risk_confirmation,
+                        open_app_callback=lambda app_name: self.open_app_by_name(app_name, notify=False, reuse_existing=True, allow_defer=False)
+                    )
+                self.computer_agent.run_task(
+                    task_description=task_description,
+                    target_app=target_app,
+                    max_steps=20,
+                    on_finish_callback=on_finish
                 )
-            self.computer_agent.run_task(
-                task_description=task_description,
-                target_app=target_app,
-                max_steps=15,
-                on_finish_callback=on_finish
+
+            threading.Thread(target=run_agent, daemon=True).start()
+
+        # In Live Talking mode, queue execution so Jarvis responds in text & voice FIRST, then starts acting!
+        if self._defer_actions_mode:
+            self._deferred_action_queue.append(_launch_control_sequence)
+            return (
+                "Tarea autorizada y en cola lista para iniciar en cuanto termines de responderle al usuario. "
+                "Responde con una confirmación breve (1 oración corta, ej. 'Enseguida, jefe. Trabajando en ello.')."
             )
 
-        threading.Thread(target=run_agent, daemon=True).start()
+        _launch_control_sequence()
         return "Control de computadora iniciado con éxito. Informa al usuario inmediatamente que estás trabajando en ello."
 
     def trigger_image_generation(self, prompt):
@@ -3134,8 +4847,10 @@ class JarvisApp(ctk.CTk):
             if dl_resp.status_code != 200:
                 raise Exception(f"Error al descargar archivo GLB: HTTP {dl_resp.status_code}")
                 
-            os.makedirs(self.models_dir, exist_ok=True)
-            save_path = os.path.join(self.models_dir, f"{proj_name}.glb")
+            folder_clean = re.sub(r'[<>:"/\\|?*]+', "", str(model_name or proj_name).strip()).strip(" ._") or proj_name
+            model_subdir = os.path.join(self.models_dir, folder_clean)
+            os.makedirs(model_subdir, exist_ok=True)
+            save_path = os.path.join(model_subdir, f"{proj_name}.glb")
             with open(save_path, "wb") as f_out:
                 f_out.write(dl_resp.content)
                 
@@ -3460,7 +5175,15 @@ class JarvisApp(ctk.CTk):
             self._drag_app_idx = None
 
     def remove_app_by_name(self, app_name):
-        if app_name.lower() in ("image-to-model", "domotica", "satelites"):
+        protected = (
+            "image-to-model",
+            "image to model (trippo 3d)",
+            "image-to-model-cad",
+            "image to model (cad)",
+            "domotica",
+            "satelites",
+        )
+        if app_name.lower().strip() in protected:
             messagebox.showerror("Error", f"La aplicación del sistema '{app_name}' no puede ser eliminada.")
             return
         if not messagebox.askyesno("Eliminar Aplicación", f"¿Desea eliminar la aplicación '{app_name}' de la consola?"):
@@ -3488,7 +5211,11 @@ class JarvisApp(ctk.CTk):
             
         name_clean = app_name.lower().strip()
         # Native apps by id or alias
-        if name_clean in ("domotica", "image-to-model", "image to model", "satelites", "satelite", "satélites"):
+        if name_clean in ("image-to-model-cad", "image to model (cad)", "image to cad", "cad"):
+            return True, {"name": "Image to model (CAD)", "id": "image-to-model-cad", "type": "App nativo"}
+        if name_clean in ("image-to-model", "image to model", "image to model (trippo 3d)", "image to model (tripo 3d)"):
+            return True, {"name": "Image to model (Trippo 3d)", "id": "image-to-model", "type": "API"}
+        if name_clean in ("domotica", "satelites", "satelite", "satélites"):
             return True, {"name": name_clean, "id": name_clean, "type": "App nativo"}
             
         apps = self.config.get("apps", [])
@@ -3515,6 +5242,10 @@ class JarvisApp(ctk.CTk):
             return ""
         import re
         task_low = task_description.lower()
+        if "image to model (cad)" in task_low or "modelo cad" in task_low or "pieza cad" in task_low:
+            return "Image to model (CAD)"
+        if "image to model (trippo" in task_low or "tripo3d" in task_low:
+            return "Image to model (Trippo 3d)"
         for app in self.config.get("apps", []):
             if app.get("type", "Programa externo") != "Programa externo":
                 continue
@@ -3821,7 +5552,7 @@ class JarvisApp(ctk.CTk):
         self.after(0, _show_on_ui)
         return f"Éxito: Se ha abierto o traído al frente la aplicación nativa {label_text}."
 
-    def open_app_by_name(self, app_name, notify=True, reuse_existing=True):
+    def open_app_by_name(self, app_name, notify=True, reuse_existing=True, allow_defer=True):
         """Launches the external application, script, or system program ONLY if authorized in apps.
         If reuse_existing is True and an external program already has an open window, restores & focuses it."""
         name_lower = app_name.lower().strip()
@@ -3836,18 +5567,29 @@ class JarvisApp(ctk.CTk):
             self.console_log(f"🛑 [SEGURIDAD]: {denial_msg}")
             return denial_msg
 
+        if allow_defer and self._defer_actions_mode:
+            disp_name = target_app.get("name", app_name)
+            self._deferred_action_queue.append(
+                lambda: self.open_app_by_name(app_name, notify=notify, reuse_existing=reuse_existing, allow_defer=False)
+            )
+            return f"Éxito: '{disp_name}' autorizado y programado para abrirse/activarse tras tu respuesta en voz."
+
         if target_app.get("id"):
             app_id = target_app["id"].lower().strip()
-            if app_id == "image-to-model":
-                return self._open_or_focus_native_window("image-to-model", ImageToModelWindow, "Image-to-model")
+            if app_id == "image-to-model-cad":
+                return self._open_or_focus_native_window("image-to-model-cad", ImageToCADWindow, "Image to model (CAD)")
+            elif app_id == "image-to-model":
+                return self._open_or_focus_native_window("image-to-model", ImageToModelWindow, "Image to model (Trippo 3d)")
             elif app_id == "domotica":
                 return self._open_or_focus_native_window("domotica", DomoticaWindow, "Domótica")
             elif app_id == "satelites":
                 return self._open_or_focus_native_window("satelites", SatellitesWindow, "Radar de Satélites")
                 
         # Fallback native matches
-        if name_lower in ("image-to-model", "image to model"):
-            return self._open_or_focus_native_window("image-to-model", ImageToModelWindow, "Image-to-model")
+        if name_lower in ("image-to-model-cad", "image to model (cad)", "image to cad"):
+            return self._open_or_focus_native_window("image-to-model-cad", ImageToCADWindow, "Image to model (CAD)")
+        elif name_lower in ("image-to-model", "image to model", "image to model (trippo 3d)", "image to model (tripo 3d)"):
+            return self._open_or_focus_native_window("image-to-model", ImageToModelWindow, "Image to model (Trippo 3d)")
         elif name_lower == "domotica":
             return self._open_or_focus_native_window("domotica", DomoticaWindow, "Domótica")
         elif name_lower in ("satelites", "satélite", "satélites"):
@@ -4002,116 +5744,644 @@ class JarvisApp(ctk.CTk):
     console_log._is_rich_terminal = True
 
     # ==========================================
-    # VIEW: CONFIGURATION
+    # MEMORY, SCHEDULES & FONT PERSONALIZATION
+    # ==========================================
+    def apply_font_size(self, pt_size):
+        """Applies user-selected font size live across chat input and all existing/new chat bubbles."""
+        try:
+            pt = max(10, min(22, int(pt_size)))
+        except Exception:
+            pt = 13
+        self.chat_font_size = pt
+        if hasattr(self, "chat_input"):
+            self.chat_input.configure(font=("Segoe UI", pt))
+        alive = []
+        for lbl in self._bubble_text_labels:
+            try:
+                if lbl.winfo_exists():
+                    if hasattr(lbl, "set_font_size"):
+                        lbl.set_font_size(pt)
+                    else:
+                        lbl.configure(font=("Segoe UI", pt))
+                    alive.append(lbl)
+            except Exception:
+                pass
+        self._bubble_text_labels = alive
+
+    def _refresh_ai_prompt_in_place(self):
+        """Updates the active AI client's system prompt immediately when memory or profile changes."""
+        if self.jarvis_ai and hasattr(self.jarvis_ai, "update_system_instruction"):
+            try:
+                self.jarvis_ai.update_system_instruction(self.build_effective_system_prompt())
+            except Exception as ex:
+                logger.debug(f"Could not hot-reload system prompt: {ex}")
+
+    def handle_save_memory_tool(self, key, value, category="preferencia"):
+        try:
+            saved = self.memory_store.upsert(key, value, category)
+            self._refresh_ai_prompt_in_place()
+            self.console_log(f"Nueva aplicación/memoria guardada: [{saved['key']}] = {saved['value']}")
+            if hasattr(self, "memory_list_container"):
+                self.after(0, self.refresh_memory_cards_in_config)
+            return f"Éxito: Guardado en memoria permanente — '{saved['key']}': '{saved['value']}'."
+        except Exception as ex:
+            return f"Error al guardar en memoria: {ex}"
+
+    def handle_delete_memory_tool(self, key):
+        removed = self.memory_store.delete(key)
+        if removed:
+            self._refresh_ai_prompt_in_place()
+            if hasattr(self, "memory_list_container"):
+                self.after(0, self.refresh_memory_cards_in_config)
+            return f"Éxito: Se eliminó el recuerdo '{key}' de la memoria permanente."
+        return f"No se encontró ningún recuerdo coincidente con '{key}'."
+
+    def handle_create_schedule_tool(self, title, schedule_type="reminder", delay_minutes=0.0, time_hhmm="", repeat="once", ai_action_prompt=""):
+        try:
+            item = self.schedule_manager.add_schedule(
+                title=title,
+                schedule_type=schedule_type,
+                delay_minutes=delay_minutes,
+                time_hhmm=time_hhmm,
+                repeat=repeat,
+                ai_action_prompt=ai_action_prompt
+            )
+            self.console_log(f"Nueva aplicación/programación creada: '{item['title']}' ({item['type']} • {item['time_hhmm']} • {item['repeat']})")
+            self.after(0, self.refresh_schedules_list)
+            rem_desc = ScheduleManager.format_remaining(item)
+            extra = f" | Acción automática: '{ai_action_prompt}'" if ai_action_prompt else ""
+            return f"Éxito: Programación '{item['title']}' registrada correctamente ({rem_desc}){extra}."
+        except Exception as ex:
+            return f"Error al crear programación: {ex}"
+
+    def handle_manage_schedules_tool(self, action="list", target=""):
+        act = str(action or "list").strip().lower()
+        if act in ("delete", "cancel", "remove", "eliminar", "cancelar"):
+            ok = self.schedule_manager.delete_schedule(target)
+            self.after(0, self.refresh_schedules_list)
+            if ok:
+                return f"Éxito: Se canceló/eliminó la programación '{target}'."
+            return f"No se encontró ninguna programación activa que coincida con '{target}'."
+
+        items = self.schedule_manager.list_all()
+        if not items:
+            return "Actualmente no hay temporizadores, alarmas ni recordatorios registrados."
+        lines = [
+            f"- [{it['id']}] ({it['type']}) '{it['title']}' -> {ScheduleManager.format_remaining(it)}"
+            + (f" | Acción IA: {it['ai_action_prompt']}" if it.get("ai_action_prompt") else "")
+            for it in items
+        ]
+        return "Programaciones registradas:\n" + "\n".join(lines)
+
+    def _on_schedule_triggered(self, item):
+        """Invoked from ScheduleManager daemon thread when a timer, alarm, reminder, or AI routine fires."""
+        title = item.get("title", "Aviso programado")
+        stype = item.get("type", "reminder")
+        ai_cmd = str(item.get("ai_action_prompt", "") or "").strip()
+
+        # Subtle system chime on Windows
+        if os.name == "nt" and self.config.get("desktop_notifications", True):
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
+
+        self.after(0, self.refresh_schedules_list)
+
+        if ai_cmd:
+            # Autonomous AI Routine (e.g. "Every morning at 8:00 AM play my favorite song on YouTube")
+            banner_title = "🤖 J.A.R.V.I.S. — Rutina Automática"
+            msg_chat = f"⏰ Ejecutando rutina programada: **{title}**\nOrden: *{ai_cmd}*"
+            self.notify_task_completion(banner_title, f"{title}: {ai_cmd}", level="info")
+            self.after(0, lambda: self.add_chat_bubble("J.A.R.V.I.S.", msg_chat))
+
+            def _run_routine():
+                prep = self._prepare_pipelined_tts(f"Iniciando rutina programada: {title}.", force_speak=True)
+                self._play_pipelined_tts(prep, force_speak=True)
+                if self.jarvis_ai:
+                    self.process_ai_response(ai_cmd)
+
+            threading.Thread(target=_run_routine, daemon=True).start()
+        else:
+            type_titles = {
+                "timer": "⏳ J.A.R.V.I.S. — Temporizador Finalizado",
+                "alarm": "⏰ J.A.R.V.I.S. — Alarma",
+                "reminder": "🔔 J.A.R.V.I.S. — Recordatorio",
+            }
+            hdr = type_titles.get(stype, "🔔 J.A.R.V.I.S. — Aviso")
+            user_title = self.config.get("user_title", "Señor")
+            spoken_msg = f"{user_title}, tiene un aviso programado: {title}."
+            self.notify_task_completion(hdr, title, level="success")
+            self.after(0, lambda: self.add_chat_bubble("J.A.R.V.I.S.", f"{hdr}\n{title}"))
+
+            def _speak_alert():
+                prep = self._prepare_pipelined_tts(spoken_msg, force_speak=True)
+                self._play_pipelined_tts(prep, force_speak=True)
+
+            threading.Thread(target=_speak_alert, daemon=True).start()
+
+    # ==========================================
+    # VIEW: SCHEDULES (Temporizadores, Alarmas, Recordatorios & Rutinas)
+    # ==========================================
+    def create_schedules_view(self):
+        frame = ctk.CTkFrame(self.views_container, fg_color="transparent")
+        frame.grid_columnconfigure(0, weight=1)
+        frame.grid_rowconfigure(0, weight=0)
+        frame.grid_rowconfigure(1, weight=0)
+        frame.grid_rowconfigure(2, weight=1)
+
+        header = ctk.CTkFrame(frame, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.grid_columnconfigure(0, weight=1)
+
+        title_col = ctk.CTkFrame(header, fg_color="transparent")
+        title_col.grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            title_col,
+            text="PROGRAMACIONES, ALARMAS Y RUTINAS IA",
+            font=("Segoe UI", 18, "bold"),
+            text_color="#00e5ff"
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            title_col,
+            text="Temporizadores en vivo, recordatorios y tareas que J.A.R.V.I.S. ejecuta automáticamente a la hora indicada.",
+            font=("Segoe UI", 11),
+            text_color="#57606f"
+        ).pack(anchor="w")
+
+        ctk.CTkButton(
+            header,
+            text="+ Nueva Programación",
+            font=("Segoe UI", 12, "bold"),
+            fg_color="#00a8ff",
+            hover_color="#00c0ff",
+            height=36,
+            command=lambda: AddScheduleWindow(self)
+        ).grid(row=0, column=1, sticky="e", padx=(10, 0))
+
+        # Tip banner showing natural voice/chat examples
+        tip_box = ctk.CTkFrame(frame, fg_color="#091428", border_width=1, border_color="#1b2538", corner_radius=8)
+        tip_box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        ctk.CTkLabel(
+            tip_box,
+            text='💡 También puedes pedirlo en el Chat o por Voz: "Jarvis, avísame en 15 minutos que revise la entrega" o "Todas las mañanas a las 8 am reproduce en YouTube mi canción favorita".',
+            font=("Segoe UI", 11),
+            text_color="#a5b1c2",
+            wraplength=760,
+            justify="left"
+        ).pack(anchor="w", padx=12, pady=7)
+
+        self.schedules_scroll = ctk.CTkScrollableFrame(frame, fg_color="#080c16", border_width=1, border_color="#1b2538")
+        self.schedules_scroll.grid(row=2, column=0, sticky="nsew", pady=4)
+        self.schedules_scroll.grid_columnconfigure(0, weight=1)
+
+        self.refresh_schedules_list()
+        return frame
+
+    def refresh_schedules_list(self):
+        if not hasattr(self, "schedules_scroll"):
+            return
+        for w in self.schedules_scroll.winfo_children():
+            w.destroy()
+        self._schedule_countdown_labels = []
+
+        items = self.schedule_manager.list_all()
+        if not items:
+            ctk.CTkLabel(
+                self.schedules_scroll,
+                text="No hay programaciones registradas aún.\nPulsa '+ Nueva Programación' o pídele un recordatorio / rutina a J.A.R.V.I.S. en el chat.",
+                font=("Segoe UI", 13),
+                text_color="#57606f",
+                justify="center"
+            ).pack(pady=45)
+            return
+
+        badge_meta = {
+            "timer": ("⏳ TEMPORIZADOR", "#00e5ff"),
+            "reminder": ("🔔 RECORDATORIO", "#ffb300"),
+            "alarm": ("⏰ ALARMA", "#ff6b81"),
+            "routine": ("🤖 RUTINA IA", "#a55eea"),
+        }
+
+        # Show active items first, completed/paused below
+        items_sorted = sorted(items, key=lambda x: (0 if x.get("enabled", True) else 1))
+        for item in items_sorted:
+            sid = item["id"]
+            stype = item.get("type", "reminder")
+            badge_txt, badge_col = badge_meta.get(stype, ("🔔 AVISO", "#00e5ff"))
+            is_enabled = bool(item.get("enabled", True))
+
+            card = ctk.CTkFrame(
+                self.schedules_scroll,
+                fg_color="#0e1726" if is_enabled else "#0a0f1a",
+                border_width=1,
+                border_color=badge_col if is_enabled else "#1b2538",
+                corner_radius=8
+            )
+            card.pack(fill="x", padx=12, pady=6)
+            card.grid_columnconfigure(0, weight=1)
+
+            left = ctk.CTkFrame(card, fg_color="transparent")
+            left.grid(row=0, column=0, sticky="ew", padx=14, pady=10)
+
+            top_row = ctk.CTkFrame(left, fg_color="transparent")
+            top_row.pack(fill="x")
+            ctk.CTkLabel(top_row, text=badge_txt, font=("Segoe UI", 10, "bold"), text_color=badge_col).pack(side="left", padx=(0, 10))
+
+            lbl_rem = ctk.CTkLabel(
+                top_row,
+                text=ScheduleManager.format_remaining(item),
+                font=("Consolas", 11, "bold"),
+                text_color="#2ed573" if is_enabled else "#57606f"
+            )
+            lbl_rem.pack(side="left")
+            self._schedule_countdown_labels.append((sid, lbl_rem))
+
+            ctk.CTkLabel(
+                left,
+                text=item.get("title", ""),
+                font=("Segoe UI", 14, "bold"),
+                text_color="#ffffff" if is_enabled else "#7f8fa6",
+                anchor="w"
+            ).pack(anchor="w", pady=(3, 1))
+
+            if item.get("ai_action_prompt"):
+                ctk.CTkLabel(
+                    left,
+                    text=f"⚡ Orden automática: {item['ai_action_prompt']}",
+                    font=("Segoe UI", 11, "italic"),
+                    text_color="#a5b1c2",
+                    anchor="w",
+                    wraplength=560,
+                    justify="left"
+                ).pack(anchor="w", pady=(1, 0))
+
+            right = ctk.CTkFrame(card, fg_color="transparent")
+            right.grid(row=0, column=1, sticky="e", padx=12, pady=10)
+
+            sw = ctk.CTkSwitch(
+                right,
+                text="Activa" if is_enabled else "Pausa",
+                font=("Segoe UI", 11),
+                progress_color="#00e5ff",
+                command=lambda i=sid: self._on_toggle_schedule_ui(i)
+            )
+            if is_enabled:
+                sw.select()
+            else:
+                sw.deselect()
+            sw.pack(side="left", padx=(0, 10))
+
+            ctk.CTkButton(
+                right,
+                text="🗑",
+                width=34,
+                height=30,
+                fg_color="#e84118",
+                hover_color="#c23616",
+                command=lambda i=sid: self._on_delete_schedule_ui(i)
+            ).pack(side="left")
+
+    def _on_toggle_schedule_ui(self, schedule_id):
+        self.schedule_manager.toggle_schedule(schedule_id)
+        self.refresh_schedules_list()
+
+    def _on_delete_schedule_ui(self, schedule_id):
+        self.schedule_manager.delete_schedule(schedule_id)
+        self.refresh_schedules_list()
+
+    def _tick_schedules_ui(self):
+        """Updates live countdown labels every second when schedules exist."""
+        try:
+            if self._schedule_countdown_labels and self.active_frame == getattr(self, "view_schedules", None):
+                by_id = {s["id"]: s for s in self.schedule_manager.list_all()}
+                for sid, lbl in list(self._schedule_countdown_labels):
+                    if sid in by_id and lbl.winfo_exists():
+                        lbl.configure(text=ScheduleManager.format_remaining(by_id[sid]))
+        except Exception:
+            pass
+        self.after(1000, self._tick_schedules_ui)
+
+    # ==========================================
+    # VIEW: CONFIGURATION & PERSONALIZATION
     # ==========================================
     def create_config_view(self):
         frame = ctk.CTkFrame(self.views_container, fg_color="transparent")
         frame.grid_columnconfigure(0, weight=1)
-        frame.grid_rowconfigure(0, weight=0) # Header
-        frame.grid_rowconfigure(1, weight=1) # Scrollable Content
-        
-        # Header
+        frame.grid_rowconfigure(0, weight=0)
+        frame.grid_rowconfigure(1, weight=1)
+
         header = ctk.CTkFrame(frame, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        title = ctk.CTkLabel(header, text="CENTRAL DE CONFIGURACIÓN", font=("Segoe UI", 18, "bold"), text_color="#00e5ff")
-        title.pack(anchor="w")
-        subtitle = ctk.CTkLabel(header, text="Configure las credenciales de conexión para el asistente conversacional J.A.R.V.I.S.", font=("Segoe UI", 11), text_color="#57606f")
-        subtitle.pack(anchor="w")
-        
-        # Scrollable container for properties
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ctk.CTkLabel(header, text="CENTRAL DE CONFIGURACIÓN Y PERSONALIZACIÓN", font=("Segoe UI", 18, "bold"), text_color="#00e5ff").pack(anchor="w")
+        ctk.CTkLabel(
+            header,
+            text="Personaliza cómo se comporta J.A.R.V.I.S., tu perfil y memoria permanente, apariencia, voz y credenciales.",
+            font=("Segoe UI", 11),
+            text_color="#57606f"
+        ).pack(anchor="w")
+
         scroll_body = ctk.CTkScrollableFrame(frame, fg_color="#080c16", border_width=1, border_color="#1b2538")
-        scroll_body.grid(row=1, column=0, sticky="nsew", pady=5)
+        scroll_body.grid(row=1, column=0, sticky="nsew", pady=4)
         scroll_body.grid_columnconfigure(0, weight=1)
-        
-        # 1. API KEY & AI PROVIDER SECTION
-        lbl_sec_api = ctk.CTkLabel(scroll_body, text="PROVEEDOR Y CREDENCIALES DE INTELIGENCIA ARTIFICIAL", font=("Segoe UI", 13, "bold"), text_color="#00e5ff")
-        lbl_sec_api.pack(anchor="w", padx=15, pady=(15, 10))
-        
-        # Provider Selector
+
+        # -------------------------------------------------------
+        # 1. COMPORTAMIENTO Y PERSONALIDAD DE J.A.R.V.I.S.
+        # -------------------------------------------------------
+        ctk.CTkLabel(
+            scroll_body,
+            text="🤖 COMPORTAMIENTO Y PERSONALIDAD DE J.A.R.V.I.S.",
+            font=("Segoe UI", 13, "bold"),
+            text_color="#00e5ff"
+        ).pack(anchor="w", padx=15, pady=(15, 8))
+
+        frame_persona = ctk.CTkFrame(scroll_body, fg_color="#0e1726", border_width=1, border_color="#1f2d40", corner_radius=8)
+        frame_persona.pack(fill="x", padx=20, pady=(0, 15))
+
+        row_p1 = ctk.CTkFrame(frame_persona, fg_color="transparent")
+        row_p1.pack(fill="x", padx=15, pady=(12, 6))
+
+        ctk.CTkLabel(row_p1, text="Cómo debe llamarte:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.opt_user_title = ctk.CTkOptionMenu(
+            row_p1,
+            values=["Señor", "Jefe", "Creador", "Mi nombre", "Amigo"],
+            width=150
+        )
+        self.opt_user_title.pack(side="left", padx=(0, 20))
+
+        ctk.CTkLabel(row_p1, text="Estilo de personalidad:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.opt_personality = ctk.CTkOptionMenu(
+            row_p1,
+            values=[
+                "Clásico Stark (Sofisticado y leal)",
+                "Directo y Conciso",
+                "Sarcástico e Ingenioso",
+                "Amigable y Cercano",
+                "Técnico y Académico"
+            ],
+            width=250
+        )
+        self.opt_personality.pack(side="left")
+
+        row_p2 = ctk.CTkFrame(frame_persona, fg_color="transparent")
+        row_p2.pack(fill="x", padx=15, pady=(4, 8))
+        ctk.CTkLabel(row_p2, text="Extensión de las respuestas:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.opt_resp_length = ctk.CTkOptionMenu(
+            row_p2,
+            values=["Breve y al grano", "Equilibrada", "Detallada"],
+            width=180
+        )
+        self.opt_resp_length.pack(side="left")
+
+        ctk.CTkLabel(
+            frame_persona,
+            text="Instrucciones base del sistema (Cómo actúa J.A.R.V.I.S.):",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#a5b1c2"
+        ).pack(anchor="w", padx=15, pady=(4, 2))
+        self.txt_system_prompt = ctk.CTkTextbox(frame_persona, height=90, fg_color="#080c16", border_width=1, border_color="#1b2538", font=("Segoe UI", 11))
+        self.txt_system_prompt.pack(fill="x", padx=15, pady=(0, 14))
+
+        # -------------------------------------------------------
+        # 2. COSAS SOBRE MÍ Y MEMORIA PERMANENTE DEL USUARIO
+        # -------------------------------------------------------
+        ctk.CTkLabel(
+            scroll_body,
+            text="👤 COSAS SOBRE MÍ Y MEMORIA PERMANENTE",
+            font=("Segoe UI", 13, "bold"),
+            text_color="#ffb300"
+        ).pack(anchor="w", padx=15, pady=(5, 8))
+
+        frame_about = ctk.CTkFrame(scroll_body, fg_color="#0e1726", border_width=1, border_color="#1f2d40", corner_radius=8)
+        frame_about.pack(fill="x", padx=20, pady=(0, 15))
+
+        row_name = ctk.CTkFrame(frame_about, fg_color="transparent")
+        row_name.pack(fill="x", padx=15, pady=(12, 6))
+        ctk.CTkLabel(row_name, text="Tu Nombre:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 10))
+        self.ent_user_name = ctk.CTkEntry(row_name, width=240, placeholder_text="Ej: Edwin / Mau")
+        self.ent_user_name.pack(side="left")
+
+        ctk.CTkLabel(
+            frame_about,
+            text="Cosas sobre mí (canción favorita, gustos, qué estudias/trabajas, rutinas, preferencias):",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#a5b1c2"
+        ).pack(anchor="w", padx=15, pady=(4, 2))
+        self.txt_about_me = ctk.CTkTextbox(frame_about, height=85, fg_color="#080c16", border_width=1, border_color="#1b2538", font=("Segoe UI", 12))
+        self.txt_about_me.pack(fill="x", padx=15, pady=(0, 10))
+
+        # Learned Memories Manager inside Config
+        ctk.CTkLabel(
+            frame_about,
+            text="🧠 Recuerdos guardados en la Memoria Permanente de J.A.R.V.I.S.:",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#00e5ff"
+        ).pack(anchor="w", padx=15, pady=(4, 4))
+
+        add_mem_row = ctk.CTkFrame(frame_about, fg_color="transparent")
+        add_mem_row.pack(fill="x", padx=15, pady=(0, 6))
+        self.ent_mem_key = ctk.CTkEntry(add_mem_row, width=170, placeholder_text="Dato (ej. Canción favorita)")
+        self.ent_mem_key.pack(side="left", padx=(0, 6))
+        self.ent_mem_val = ctk.CTkEntry(add_mem_row, placeholder_text="Valor (ej. Viva La Vida - Coldplay)")
+        self.ent_mem_val.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ctk.CTkButton(
+            add_mem_row,
+            text="+ Guardar Recuerdo",
+            width=135,
+            fg_color="#10ac84",
+            hover_color="#1dd1a1",
+            font=("Segoe UI", 11, "bold"),
+            command=self._add_memory_from_config_ui
+        ).pack(side="right")
+
+        self.memory_list_container = ctk.CTkFrame(frame_about, fg_color="#080c16", corner_radius=6)
+        self.memory_list_container.pack(fill="x", padx=15, pady=(2, 14))
+
+        # -------------------------------------------------------
+        # 3. APARIENCIA, FUENTE, VOZ Y SISTEMA
+        # -------------------------------------------------------
+        ctk.CTkLabel(
+            scroll_body,
+            text="🎨 APARIENCIA, TAMAÑO DE FUENTE, VOZ Y AVISOS",
+            font=("Segoe UI", 13, "bold"),
+            text_color="#00e5ff"
+        ).pack(anchor="w", padx=15, pady=(5, 8))
+
+        frame_ui = ctk.CTkFrame(scroll_body, fg_color="#0e1726", border_width=1, border_color="#1f2d40", corner_radius=8)
+        frame_ui.pack(fill="x", padx=20, pady=(0, 15))
+
+        row_ui1 = ctk.CTkFrame(frame_ui, fg_color="transparent")
+        row_ui1.pack(fill="x", padx=15, pady=(12, 8))
+
+        ctk.CTkLabel(row_ui1, text="Tamaño de fuente del chat:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.opt_font_size = ctk.CTkOptionMenu(
+            row_ui1,
+            values=["Pequeña (11)", "Normal (13)", "Grande (15)", "Extra Grande (17)"],
+            width=165,
+            command=self._on_font_option_preview
+        )
+        self.opt_font_size.pack(side="left", padx=(0, 22))
+
+        ctk.CTkLabel(row_ui1, text="Velocidad de voz (TTS):", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.opt_tts_speed = ctk.CTkOptionMenu(
+            row_ui1,
+            values=["Pausada (-10%)", "Normal (+0%)", "Rápida (+15%)", "Muy rápida (+25%)"],
+            width=165
+        )
+        self.opt_tts_speed.pack(side="left")
+
+        row_ui2 = ctk.CTkFrame(frame_ui, fg_color="transparent")
+        row_ui2.pack(fill="x", padx=15, pady=(4, 14))
+
+        self.sw_wake_word = ctk.CTkSwitch(
+            row_ui2,
+            text='Requerir palabra clave "Jarvis" en Live Talking',
+            font=("Segoe UI", 11),
+            progress_color="#00e5ff"
+        )
+        self.sw_wake_word.pack(side="left", padx=(0, 24))
+
+        self.sw_notifications = ctk.CTkSwitch(
+            row_ui2,
+            text="Notificaciones nativas de escritorio y sonido al terminar tareas/alarmas",
+            font=("Segoe UI", 11),
+            progress_color="#2ed573"
+        )
+        self.sw_notifications.pack(side="left")
+
+        # -------------------------------------------------------
+        # 4. CREDENCIALES DE IA (DEEPSEEK / GEMINI)
+        # -------------------------------------------------------
+        ctk.CTkLabel(
+            scroll_body,
+            text="🔑 PROVEEDOR Y CREDENCIALES DE INTELIGENCIA ARTIFICIAL",
+            font=("Segoe UI", 13, "bold"),
+            text_color="#00e5ff"
+        ).pack(anchor="w", padx=15, pady=(5, 8))
+
         self.lbl_provider_sel = ctk.CTkLabel(scroll_body, text="Proveedor de IA Activo:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2")
-        self.lbl_provider_sel.pack(anchor="w", padx=25, pady=2)
-        
+        self.lbl_provider_sel.pack(anchor="w", padx=20, pady=2)
+
         self.opt_ai_provider = ctk.CTkOptionMenu(
             scroll_body,
             values=["DeepSeek", "Gemini"],
             width=250,
             command=self.on_ai_provider_changed
         )
-        self.opt_ai_provider.pack(anchor="w", padx=25, pady=(0, 15))
+        self.opt_ai_provider.pack(anchor="w", padx=20, pady=(0, 12))
 
-        # DeepSeek Config Frame
         self.frame_deepseek = ctk.CTkFrame(scroll_body, fg_color="#0e1726", border_width=1, border_color="#1f2d40", corner_radius=6)
-        self.frame_deepseek.pack(fill="x", padx=25, pady=(0, 15))
-        
-        lbl_ds_title = ctk.CTkLabel(self.frame_deepseek, text="Configuración DeepSeek", font=("Segoe UI", 12, "bold"), text_color="#00d2d3")
-        lbl_ds_title.pack(anchor="w", padx=15, pady=(10, 5))
-        
-        self.lbl_ds_key = ctk.CTkLabel(self.frame_deepseek, text="DeepSeek API Key:", font=("Segoe UI", 11), text_color="#a5b1c2")
-        self.lbl_ds_key.pack(anchor="w", padx=15, pady=2)
-        
-        self.ent_deepseek_key = ctk.CTkEntry(self.frame_deepseek, placeholder_text="sk-...", width=550, show="*")
-        self.ent_deepseek_key.pack(anchor="w", padx=15, pady=(0, 10))
-        
-        self.lbl_ds_model = ctk.CTkLabel(self.frame_deepseek, text="Modelo de DeepSeek:", font=("Segoe UI", 11), text_color="#a5b1c2")
-        self.lbl_ds_model.pack(anchor="w", padx=15, pady=2)
-        
+        self.frame_deepseek.pack(fill="x", padx=20, pady=(0, 12))
+        ctk.CTkLabel(self.frame_deepseek, text="Configuración DeepSeek", font=("Segoe UI", 12, "bold"), text_color="#00d2d3").pack(anchor="w", padx=15, pady=(10, 5))
+        ctk.CTkLabel(self.frame_deepseek, text="DeepSeek API Key:", font=("Segoe UI", 11), text_color="#a5b1c2").pack(anchor="w", padx=15, pady=2)
+        self.ent_deepseek_key = ctk.CTkEntry(self.frame_deepseek, placeholder_text="sk-...", width=480, show="*")
+        self.ent_deepseek_key.pack(anchor="w", padx=15, pady=(0, 8))
+        ctk.CTkLabel(self.frame_deepseek, text="Modelo de DeepSeek:", font=("Segoe UI", 11), text_color="#a5b1c2").pack(anchor="w", padx=15, pady=2)
         self.opt_deepseek_model = ctk.CTkOptionMenu(
             self.frame_deepseek,
-            values=[
-                "deepseek-v4-pro",
-                "deepseek-flash",
-                "deepseek-chat",
-                "deepseek-reasoner"
-            ],
+            values=["deepseek-v4-pro", "deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
             width=250
         )
-        self.opt_deepseek_model.pack(anchor="w", padx=15, pady=(0, 15))
+        self.opt_deepseek_model.pack(anchor="w", padx=15, pady=(0, 12))
 
-        # Gemini Config Frame
         self.frame_gemini = ctk.CTkFrame(scroll_body, fg_color="#0e1726", border_width=1, border_color="#1f2d40", corner_radius=6)
-        self.frame_gemini.pack(fill="x", padx=25, pady=(0, 15))
-        
-        lbl_gem_title = ctk.CTkLabel(self.frame_gemini, text="Configuración Gemini AI", font=("Segoe UI", 12, "bold"), text_color="#00e5ff")
-        lbl_gem_title.pack(anchor="w", padx=15, pady=(10, 5))
-        
-        self.lbl_api_key = ctk.CTkLabel(self.frame_gemini, text="Gemini API Key:", font=("Segoe UI", 11), text_color="#a5b1c2")
-        self.lbl_api_key.pack(anchor="w", padx=15, pady=2)
-        
-        self.ent_api_key = ctk.CTkEntry(self.frame_gemini, placeholder_text="AIzaSy...", width=550, show="*")
-        self.ent_api_key.pack(anchor="w", padx=15, pady=(0, 10))
-        
-        self.lbl_model_sel = ctk.CTkLabel(self.frame_gemini, text="Modelo de Gemini:", font=("Segoe UI", 11), text_color="#a5b1c2")
-        self.lbl_model_sel.pack(anchor="w", padx=15, pady=2)
-        
+        self.frame_gemini.pack(fill="x", padx=20, pady=(0, 15))
+        ctk.CTkLabel(self.frame_gemini, text="Configuración Gemini AI", font=("Segoe UI", 12, "bold"), text_color="#00e5ff").pack(anchor="w", padx=15, pady=(10, 5))
+        ctk.CTkLabel(self.frame_gemini, text="Gemini API Key:", font=("Segoe UI", 11), text_color="#a5b1c2").pack(anchor="w", padx=15, pady=2)
+        self.ent_api_key = ctk.CTkEntry(self.frame_gemini, placeholder_text="AIzaSy...", width=480, show="*")
+        self.ent_api_key.pack(anchor="w", padx=15, pady=(0, 8))
+        ctk.CTkLabel(self.frame_gemini, text="Modelo de Gemini:", font=("Segoe UI", 11), text_color="#a5b1c2").pack(anchor="w", padx=15, pady=2)
         self.opt_model = ctk.CTkOptionMenu(
-            self.frame_gemini, 
+            self.frame_gemini,
             values=[
-                "gemini-3.5-flash", 
-                "gemini-3.5-flash-lite", 
-                "gemini-3.6-flash", 
-                "gemini-3.1-pro", 
-                "gemini-3.1-flash-lite", 
-                "gemini-3-flash",
-                "gemini-1.5-flash",
-                "gemini-1.5-pro"
+                "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash",
+                "gemini-3.1-pro", "gemini-3.1-flash-lite", "gemini-3-flash",
+                "gemini-1.5-flash", "gemini-1.5-pro"
             ],
             width=250
         )
-        self.opt_model.pack(anchor="w", padx=15, pady=(0, 15))
-        
+        self.opt_model.pack(anchor="w", padx=15, pady=(0, 12))
+
         # Save Configuration Button
         self.btn_save_config = ctk.CTkButton(
-            scroll_body, 
-            text="GUARDAR CONFIGURACIÓN Y CONECTAR SISTEMA", 
+            scroll_body,
+            text="💾 GUARDAR PERSONALIZACIÓN Y CONECTAR SISTEMA",
             font=("Segoe UI", 13, "bold"),
-            fg_color="#00a8ff", 
+            fg_color="#00a8ff",
             hover_color="#00c0ff",
-            height=40,
+            height=42,
             command=self.save_config_from_fields
         )
-        self.btn_save_config.pack(anchor="w", padx=25, pady=(10, 30))
-        
+        self.btn_save_config.pack(anchor="w", padx=20, pady=(6, 30))
+
         return frame
+
+    def _on_font_option_preview(self, selection):
+        import re
+        m = re.search(r"(\d+)", str(selection))
+        if m:
+            self.apply_font_size(int(m.group(1)))
+
+    def _add_memory_from_config_ui(self):
+        k = self.ent_mem_key.get().strip()
+        v = self.ent_mem_val.get().strip()
+        if not k or not v:
+            self.show_toast("Ingrese dato y valor para recordar")
+            return
+        self.memory_store.upsert(k, v, "preferencia")
+        self.ent_mem_key.delete(0, "end")
+        self.ent_mem_val.delete(0, "end")
+        self.refresh_memory_cards_in_config()
+        self._refresh_ai_prompt_in_place()
+        self.show_toast("Recuerdo guardado en memoria")
+
+    def _delete_memory_from_config_ui(self, mem_id):
+        self.memory_store.delete(mem_id)
+        self.refresh_memory_cards_in_config()
+        self._refresh_ai_prompt_in_place()
+
+    def refresh_memory_cards_in_config(self):
+        if not hasattr(self, "memory_list_container"):
+            return
+        for w in self.memory_list_container.winfo_children():
+            w.destroy()
+
+        items = self.memory_store.list_all()
+        if not items:
+            ctk.CTkLabel(
+                self.memory_list_container,
+                text="Sin recuerdos guardados todavía. Puedes añadir uno arriba o decirle cosas a J.A.R.V.I.S. en el chat.",
+                font=("Segoe UI", 11),
+                text_color="#57606f"
+            ).pack(anchor="w", padx=10, pady=8)
+            return
+
+        for it in items:
+            row = ctk.CTkFrame(self.memory_list_container, fg_color="#0e1726", corner_radius=6)
+            row.pack(fill="x", padx=8, pady=3)
+            ctk.CTkLabel(
+                row,
+                text=f"• {it.get('key')}: ",
+                font=("Segoe UI", 11, "bold"),
+                text_color="#00e5ff"
+            ).pack(side="left", padx=(10, 2), pady=5)
+            ctk.CTkLabel(
+                row,
+                text=str(it.get("value", "")),
+                font=("Segoe UI", 11),
+                text_color="#ecf0f1"
+            ).pack(side="left", pady=5)
+            ctk.CTkButton(
+                row,
+                text="✕",
+                width=24,
+                height=22,
+                fg_color="#e84118",
+                hover_color="#c23616",
+                font=("Segoe UI", 10, "bold"),
+                command=lambda mid=it["id"]: self._delete_memory_from_config_ui(mid)
+            ).pack(side="right", padx=6, pady=4)
 
     def on_ai_provider_changed(self, provider):
         """Highlights the active provider section."""
@@ -4123,20 +6393,67 @@ class JarvisApp(ctk.CTk):
             self.frame_deepseek.configure(border_color="#1f2d40", border_width=1)
 
     def load_config_values_into_fields(self):
-        """Fills entry widgets with current config values when Tab Config is opened."""
+        """Fills all personalization, memory, appearance, and API widgets with current config values."""
         provider = self.config.get("ai_provider", "DeepSeek")
         if provider in self.opt_ai_provider._values:
             self.opt_ai_provider.set(provider)
         self.on_ai_provider_changed(provider)
 
-        # DeepSeek
+        # Behavior & Persona
+        utitle = self.config.get("user_title", "Señor")
+        if utitle in self.opt_user_title._values:
+            self.opt_user_title.set(utitle)
+
+        pstyle = self.config.get("personality_style", "Clásico Stark (Sofisticado y leal)")
+        if pstyle in self.opt_personality._values:
+            self.opt_personality.set(pstyle)
+
+        rlen = self.config.get("response_length", "Equilibrada")
+        if rlen in self.opt_resp_length._values:
+            self.opt_resp_length.set(rlen)
+
+        self.txt_system_prompt.delete("1.0", "end")
+        self.txt_system_prompt.insert("1.0", self.config.get("system_prompt", ""))
+
+        # About Me & Memories
+        self.ent_user_name.delete(0, "end")
+        self.ent_user_name.insert(0, self.config.get("user_name", ""))
+
+        self.txt_about_me.delete("1.0", "end")
+        self.txt_about_me.insert("1.0", self.config.get("about_me", ""))
+        self.refresh_memory_cards_in_config()
+
+        # Font, Voice & Switches
+        fsize = int(self.config.get("font_size", 13) or 13)
+        font_map = {11: "Pequeña (11)", 13: "Normal (13)", 15: "Grande (15)", 17: "Extra Grande (17)"}
+        self.opt_font_size.set(font_map.get(fsize, "Normal (13)"))
+
+        rate_val = self.config.get("tts_speed", "+0%")
+        rate_map = {
+            "-10%": "Pausada (-10%)",
+            "+0%": "Normal (+0%)",
+            "+15%": "Rápida (+15%)",
+            "+25%": "Muy rápida (+25%)",
+        }
+        self.opt_tts_speed.set(rate_map.get(rate_val, "Normal (+0%)"))
+
+        if self.config.get("wake_word_required", True):
+            self.sw_wake_word.select()
+        else:
+            self.sw_wake_word.deselect()
+
+        if self.config.get("desktop_notifications", True):
+            self.sw_notifications.select()
+        else:
+            self.sw_notifications.deselect()
+
+        # DeepSeek & Gemini Keys
         self.ent_deepseek_key.delete(0, "end")
         self.ent_deepseek_key.insert(0, self.config.get("deepseek_api_key", ""))
         ds_model = self.config.get("deepseek_model", "deepseek-v4-pro")
         if ds_model in self.opt_deepseek_model._values:
             self.opt_deepseek_model.set(ds_model)
 
-        # Gemini
         self.ent_api_key.delete(0, "end")
         self.ent_api_key.insert(0, self.config.get("gemini_api_key", ""))
         gem_model = self.config.get("gemini_model", "gemini-3.5-flash")
@@ -4144,16 +6461,39 @@ class JarvisApp(ctk.CTk):
             self.opt_model.set(gem_model)
 
     def save_config_from_fields(self):
-        """Saves values from entries to local file and updates current state."""
+        """Saves all personalization, profile, appearance, and API settings and hot-reloads J.A.R.V.I.S."""
+        import re
         self.config["ai_provider"] = self.opt_ai_provider.get()
         self.config["deepseek_api_key"] = self.ent_deepseek_key.get().strip()
         self.config["deepseek_model"] = self.opt_deepseek_model.get()
         self.config["gemini_api_key"] = self.ent_api_key.get().strip()
         self.config["gemini_model"] = self.opt_model.get()
-        
+
+        self.config["user_title"] = self.opt_user_title.get()
+        self.config["personality_style"] = self.opt_personality.get()
+        self.config["response_length"] = self.opt_resp_length.get()
+        sys_txt = self.txt_system_prompt.get("1.0", "end").strip()
+        if sys_txt:
+            self.config["system_prompt"] = sys_txt
+
+        self.config["user_name"] = self.ent_user_name.get().strip()
+        self.config["about_me"] = self.txt_about_me.get("1.0", "end").strip()
+
+        m_font = re.search(r"(\d+)", self.opt_font_size.get())
+        fsize = int(m_font.group(1)) if m_font else 13
+        self.config["font_size"] = fsize
+        self.apply_font_size(fsize)
+
+        rate_sel = self.opt_tts_speed.get()
+        m_rate = re.search(r"([+-]\d+%)", rate_sel)
+        self.config["tts_speed"] = m_rate.group(1) if m_rate else "+0%"
+
+        self.config["wake_word_required"] = bool(self.sw_wake_word.get())
+        self.config["desktop_notifications"] = bool(self.sw_notifications.get())
+
         if save_config(self.config):
-            messagebox.showinfo("Configuración Guardada", "La configuración ha sido persistida con éxito.")
-            # Reconnect active AI client
+            self.show_toast("Personalización y configuración guardadas")
+            messagebox.showinfo("Configuración Guardada", "Toda tu personalización, perfil y configuración han sido guardados con éxito.")
             self.init_ai_client()
             self.update_system_status()
         else:
